@@ -78,7 +78,11 @@ describe('CleanupOrchestrator', () => {
 
     // Mock PackageRepo
     mockPackageRepo = {
-      loadPackages: vi.fn().mockResolvedValue(undefined)
+      loadPackages: vi.fn().mockResolvedValue(undefined),
+      getDigests: vi.fn().mockReturnValue(new Set(['sha256:before'])),
+      // Default: the post-untag listing can't be reused, so the orchestrator
+      // reloads from the API (the behaviour these tests were written for).
+      applyUntag: vi.fn().mockReturnValue(false)
     } as any
     vi.mocked(PackageRepo).mockImplementation(function () {
       return mockPackageRepo
@@ -133,8 +137,9 @@ describe('CleanupOrchestrator', () => {
 
     // Mock ImageDeleter
     mockImageDeleter = {
-      performUntagging: vi.fn().mockResolvedValue(false),
+      performUntagging: vi.fn().mockResolvedValue(null),
       deleteImages: vi.fn().mockResolvedValue({
+        deleted: new Set<string>(),
         numberImagesDeleted: 0,
         numberMultiImagesDeleted: 0
       })
@@ -252,8 +257,25 @@ describe('CleanupOrchestrator', () => {
   })
 
   describe('run', () => {
+    const untagResult = {
+      movedTags: new Map([['v1', 'digest1']]),
+      deletedPlaceholders: ['sha256:placeholder']
+    }
+
     beforeEach(async () => {
       await orchestrator.reload()
+    })
+
+    it('records the deleted digests in the returned statistics', async () => {
+      mockImageDeleter.deleteImages.mockResolvedValueOnce({
+        deleted: new Set(['sha256:x', 'sha256:y']),
+        numberImagesDeleted: 2,
+        numberMultiImagesDeleted: 0
+      })
+
+      const stats = await orchestrator.run()
+
+      expect(stats.deletedDigests).toEqual(['sha256:x', 'sha256:y'])
     })
 
     it('should process tag deletions when deleteTags is configured', async () => {
@@ -287,7 +309,7 @@ describe('CleanupOrchestrator', () => {
           untagOperations: new Map()
         })
 
-      mockImageDeleter.performUntagging.mockResolvedValue(true)
+      mockImageDeleter.performUntagging.mockResolvedValue(untagResult)
 
       await orchestrator.run()
 
@@ -297,6 +319,63 @@ describe('CleanupOrchestrator', () => {
       )
       expect(mockPackageRepo.loadPackages).toHaveBeenCalledTimes(2)
       expect(mockDeletionStrategy.processTagDeletions).toHaveBeenCalledTimes(2)
+    })
+
+    it('reuses the post-untag listing instead of fetching it again when it provably reflects the untag', async () => {
+      config.deleteTags = 'v1'
+      mockDeletionStrategy.processTagDeletions
+        .mockResolvedValueOnce({
+          deleteSet: new Set(),
+          untagOperations: new Map([['digest1', ['v1']]])
+        })
+        .mockResolvedValueOnce({
+          deleteSet: new Set(['digest1']),
+          untagOperations: new Map()
+        })
+      mockImageDeleter.performUntagging.mockResolvedValue(untagResult)
+      mockPackageRepo.applyUntag.mockReturnValue(true)
+      const prune = vi.fn()
+      ;(orchestrator as any).manifestCache = { prune }
+
+      await orchestrator.run()
+
+      // applyUntag sees what untag changed and what was listed before it.
+      expect(mockPackageRepo.applyUntag).toHaveBeenCalledWith(
+        untagResult,
+        new Set(['sha256:before'])
+      )
+      // No second fetch: only the reload() in beforeEach listed packages,
+      // but the plan is still rebuilt and re-processed.
+      expect(mockPackageRepo.loadPackages).toHaveBeenCalledTimes(1)
+      expect(mockManifestAnalyzer.loadDigestUsedByMap).toHaveBeenCalledTimes(2)
+      expect(mockDeletionStrategy.processTagDeletions).toHaveBeenCalledTimes(2)
+      // The cache drops the deleted placeholders, as reload() would.
+      expect(prune).toHaveBeenCalledWith(new Set(['sha256:before']))
+      expect(core.info).not.toHaveBeenCalledWith(
+        'Reloading action due to untagging'
+      )
+    })
+
+    it('falls back to a full reload when the post-untag listing may be stale', async () => {
+      config.deleteTags = 'v1'
+      mockDeletionStrategy.processTagDeletions
+        .mockResolvedValueOnce({
+          deleteSet: new Set(),
+          untagOperations: new Map([['digest1', ['v1']]])
+        })
+        .mockResolvedValueOnce({
+          deleteSet: new Set(),
+          untagOperations: new Map()
+        })
+      mockImageDeleter.performUntagging.mockResolvedValue(untagResult)
+      mockPackageRepo.applyUntag.mockReturnValue(false)
+
+      await orchestrator.run()
+
+      expect(mockPackageRepo.loadPackages).toHaveBeenCalledTimes(2)
+      expect(core.info).toHaveBeenCalledWith(
+        'Reloading action due to untagging'
+      )
     })
 
     it('drops post-reload untagOperations (gate-kept images would otherwise re-untag)', async () => {
@@ -319,7 +398,7 @@ describe('CleanupOrchestrator', () => {
           deleteSet: new Set(['digest3']),
           untagOperations: new Map([['gate-kept', ['tag1']]])
         })
-      mockImageDeleter.performUntagging.mockResolvedValue(true)
+      mockImageDeleter.performUntagging.mockResolvedValue(untagResult)
 
       const stats = await orchestrator.run()
 
@@ -353,7 +432,7 @@ describe('CleanupOrchestrator', () => {
       mockDeletionStrategy.computeKeepNTaggedDigests.mockReturnValueOnce(
         new Set(['keep-digest'])
       )
-      mockImageDeleter.performUntagging.mockResolvedValue(false)
+      mockImageDeleter.performUntagging.mockResolvedValue(null)
 
       await orchestrator.run()
 
@@ -407,6 +486,27 @@ describe('CleanupOrchestrator', () => {
       )
     })
 
+    it('processes BOTH partial and ghost images when both options are set', async () => {
+      // Regression: these used to be if/else, so enabling both silently
+      // dropped every ghost image. The two finders return disjoint sets,
+      // so both must run and both sets must be deleted.
+      config.deletePartialImages = true
+      config.deleteGhostImages = true
+      mockImageValidator.findPartialImages.mockResolvedValue(
+        new Set(['partial1'])
+      )
+      mockImageValidator.findGhostImages.mockResolvedValue(new Set(['ghost1']))
+
+      await orchestrator.run()
+
+      expect(mockImageValidator.findPartialImages).toHaveBeenCalled()
+      expect(mockImageValidator.findGhostImages).toHaveBeenCalled()
+      expect(mockImageDeleter.deleteImages).toHaveBeenCalledWith(
+        new Set(['partial1', 'ghost1']),
+        expect.any(Function)
+      )
+    })
+
     it('should process orphaned images when deleteOrphanedImages is true', async () => {
       config.deleteOrphanedImages = true
       const orphanedImages = new Set(['orphan1', 'orphan2'])
@@ -418,6 +518,30 @@ describe('CleanupOrchestrator', () => {
       expect(mockImageDeleter.deleteImages).toHaveBeenCalledWith(
         orphanedImages,
         expect.any(Function)
+      )
+    })
+
+    it('passes the exclude list to findOrphanedImages so exclude-tags can veto orphans', async () => {
+      config.deleteOrphanedImages = true
+      mockImageFilter.applyExclusionFilters.mockReturnValue(['sha256-abc.sig'])
+      mockImageValidator.findOrphanedImages.mockReturnValue(new Set())
+      // The child -> parents map, so an orphan with an excluded child is
+      // kept rather than cascade-deleting that child.
+      const digestUsedBy = new Map([['sha256:child', new Set(['sha256:p'])]])
+      mockManifestAnalyzer.loadDigestUsedByMap.mockResolvedValue({
+        digestUsedBy,
+        subjectReferrers: new Map()
+      })
+      // reload() (run's beforeEach) captured excludeTags before this
+      // override; re-run it so the new exclude list is picked up.
+      await orchestrator.reload()
+
+      await orchestrator.run()
+
+      expect(mockImageValidator.findOrphanedImages).toHaveBeenCalledWith(
+        expect.any(Map),
+        ['sha256-abc.sig'],
+        digestUsedBy
       )
     })
 

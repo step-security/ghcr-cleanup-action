@@ -1,5 +1,10 @@
 import * as core from '@actions/core'
-import { MapPrinter, validateUserRegex } from './utils.js'
+import {
+  MapPrinter,
+  assertValidRegex,
+  validateUserRegex,
+  warnIfUnanchoredRegex
+} from './utils.js'
 import { OctokitClient } from './octokit-client.js'
 import humanInterval from 'human-interval'
 
@@ -35,6 +40,8 @@ export class Config {
   keepNuntagged?: number
   keepNtagged?: number
   dryRun?: boolean
+  writeSummary = true
+  manifestCache = true
   validate?: boolean
   logLevel: LogLevel
   useRegex?: boolean
@@ -48,8 +55,30 @@ export class Config {
   }
 }
 
+/**
+ * Parse a keep-n count. Only a plain whole number is accepted: parseInt
+ * would read "1,000" or "1e2" as 1, and a keep count silently smaller
+ * than intended deletes more than asked.
+ */
+export function parseCount(name: string, raw: string): number {
+  const value = raw.trim()
+  if (/^-\d+$/.test(value)) {
+    throw new Error(`${name} is negative`)
+  }
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) {
+    throw new Error(`${name} is not a whole number: "${raw}"`)
+  }
+  return Number(value)
+}
+
 export async function buildConfig(): Promise<Config> {
   const token: string = core.getInput('token', { required: true })
+  // Register the token with the runner's log masker. Values arriving via
+  // ${{ secrets.* }} are masked already; this masks any later occurrence in
+  // the job log of one that wasn't (hardcoded, or passed through an
+  // env/output chain that broke the taint). It can't retroactively mask the
+  // step's `with:` echo, which the runner prints before the action starts.
+  core.setSecret(token)
   const config = new Config()
   config.token = token
   config.owner = core.getInput('owner')
@@ -139,25 +168,17 @@ export async function buildConfig(): Promise<Config> {
   }
 
   if (core.getInput('keep-n-tagged')) {
-    const value: number = parseInt(core.getInput('keep-n-tagged'))
-    if (isNaN(value)) {
-      throw new Error('keep-n-tagged is not number')
-    } else if (value < 0) {
-      throw new Error('keep-n-tagged is negative')
-    } else {
-      config.keepNtagged = value
-    }
+    config.keepNtagged = parseCount(
+      'keep-n-tagged',
+      core.getInput('keep-n-tagged')
+    )
   }
 
   if (core.getInput('keep-n-untagged')) {
-    const value: number = parseInt(core.getInput('keep-n-untagged'))
-    if (isNaN(value)) {
-      throw new Error('keep-n-untagged is not number')
-    } else if (value < 0) {
-      throw new Error('keep-n-untagged is negative')
-    } else {
-      config.keepNuntagged = value
-    }
+    config.keepNuntagged = parseCount(
+      'keep-n-untagged',
+      core.getInput('keep-n-untagged')
+    )
   }
 
   if (core.getInput('delete-untagged')) {
@@ -191,6 +212,14 @@ export async function buildConfig(): Promise<Config> {
   }
   if (core.getInput('delete-orphaned-images')) {
     config.deleteOrphanedImages = core.getBooleanInput('delete-orphaned-images')
+  }
+
+  if (core.getInput('write-summary')) {
+    config.writeSummary = core.getBooleanInput('write-summary')
+  }
+
+  if (core.getInput('manifest-cache')) {
+    config.manifestCache = core.getBooleanInput('manifest-cache')
   }
 
   if (core.getInput('dry-run')) {
@@ -230,6 +259,21 @@ export async function buildConfig(): Promise<Config> {
   // message rather than burning workflow minutes inside `.test()`. The
   // skip-regex-checks escape hatch lets a workflow author who deliberately
   // needs a very large/complex pattern opt out of these guards.
+  // Syntax first, always: each pattern exactly as it is later compiled
+  // (image-filter.ts uses the tag patterns as given; main.ts trims the
+  // package pattern).
+  if (config.useRegex) {
+    if (config.deleteTags) {
+      assertValidRegex(config.deleteTags, 'delete-tags')
+    }
+    if (config.excludeTags) {
+      assertValidRegex(config.excludeTags, 'exclude-tags')
+    }
+    if (config.expandPackages && config.package) {
+      assertValidRegex(config.package.trim(), 'package')
+    }
+  }
+
   if (config.useRegex && !config.skipRegexChecks) {
     if (config.deleteTags) {
       validateUserRegex(config.deleteTags, 'delete-tags')
@@ -239,6 +283,22 @@ export async function buildConfig(): Promise<Config> {
     }
     if (config.expandPackages && config.package) {
       validateUserRegex(config.package, 'package')
+    }
+  }
+
+  // Separate from the safety checks above (and not silenced by
+  // skip-regex-checks): substring matching is a semantics footgun, not
+  // a resource-safety issue, so the heads-up stays on even for authors
+  // who opted out of the ReDoS/length guards.
+  if (config.useRegex) {
+    if (config.deleteTags) {
+      warnIfUnanchoredRegex(config.deleteTags, 'delete-tags')
+    }
+    if (config.excludeTags) {
+      warnIfUnanchoredRegex(config.excludeTags, 'exclude-tags')
+    }
+    if (config.expandPackages && config.package) {
+      warnIfUnanchoredRegex(config.package, 'package')
     }
   }
 
@@ -328,6 +388,12 @@ export async function buildConfig(): Promise<Config> {
     optionsMap.add('validate', `${config.validate}`)
   }
   optionsMap.add('log-level', LogLevel[config.logLevel])
+  if (!config.writeSummary) {
+    optionsMap.add('write-summary', 'false')
+  }
+  if (!config.manifestCache) {
+    optionsMap.add('manifest-cache', 'false')
+  }
 
   if (config.useRegex !== undefined) {
     optionsMap.add('use-regex', `${config.useRegex}`)

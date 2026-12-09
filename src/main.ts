@@ -1,5 +1,5 @@
 import * as core from '@actions/core'
-import { Config, buildConfig } from './config.js'
+import { Config, LogLevel, buildConfig } from './config.js'
 import { PackageRepo } from './package-repo.js'
 import { OctokitClient } from './octokit-client.js'
 import wcmatch from 'wildcard-match'
@@ -62,6 +62,9 @@ async function validateSubscription() {
   }
 }
 
+// GitHub caps a single step output at 1 MB.
+const MAX_STEP_OUTPUT_BYTES = 1024 * 1024
+
 /*
  * Main program entrypoint
  */
@@ -77,8 +80,10 @@ export async function run(): Promise<void> {
     const action = new CleanupAction(config, octokitClient)
     await action.run()
   } catch (error) {
-    // Fail the workflow run if an error occurs
-    if (error instanceof Error) core.setFailed(error.message)
+    // Fail the workflow run if an error occurs. Handle non-Error throws
+    // too (string/object rejections, cross-realm Errors) — swallowing
+    // them would leave an aborted cleanup reporting success.
+    core.setFailed(error instanceof Error ? error.message : String(error))
   }
 }
 
@@ -96,7 +101,7 @@ class CleanupAction {
   async run(): Promise<void> {
     const startedAt = Date.now()
 
-    let targetPackages: string[] = []
+    let targetPackages: string[]
     if (this.config.expandPackages) {
       // first make sure sure we have PAT
       const auth = createTokenAuth(this.config.token)
@@ -134,6 +139,21 @@ class CleanupAction {
         const isTagMatch = wcmatch(patterns)
         targetPackages = packagesInUse.filter(name => isTagMatch(name))
       }
+
+      // Owner-wide selection deserves a loud callout: delete-untagged
+      // defaults to true when no other rule is set, so a bare "*"
+      // package pattern is one line of config away from deleting
+      // untagged images in every package the PAT can see. Keyed on the
+      // outcome (matched everything) rather than the pattern's
+      // spelling, so ".*" and friends trigger it too.
+      if (
+        targetPackages.length > 1 &&
+        targetPackages.length === packagesInUse.length
+      ) {
+        core.warning(
+          `Package pattern "${this.config.package}" matched all ${targetPackages.length} packages owned by ${this.config.owner}. The configured cleanup rules will run against every one of them — use dry-run: true to preview the result.`
+        )
+      }
     } else {
       targetPackages = this.config.package
         .split(',')
@@ -155,13 +175,60 @@ class CleanupAction {
     let globalStatistics = new CleanupTaskStatistics('combined-action', 0, 0)
     const perPackageStats: CleanupTaskStatistics[] = []
     const cacheStats = { hits: 0, misses: 0 }
+    // Set the step outputs even if a package fails partway: they then cover
+    // the packages that completed, so an aggregating workflow still sees
+    // what was actually deleted.
+    try {
+      await this.cleanPackages(targetPackages, perPackageStats, cacheStats)
+    } finally {
+      this.setOutputs(perPackageStats)
+    }
+    for (const stats of perPackageStats) {
+      globalStatistics = globalStatistics.add(stats)
+    }
+
+    if (targetPackages.length > 1) {
+      globalStatistics.print()
+    }
+
+    const durationMs = Date.now() - startedAt
+    if (this.config.writeSummary) {
+      await this.writeJobSummary(
+        targetPackages,
+        perPackageStats,
+        globalStatistics,
+        durationMs,
+        cacheStats
+      )
+    }
+  }
+
+  /**
+   * Clean each target package in turn, appending its statistics to
+   * `perPackageStats` as soon as it completes.
+   */
+  private async cleanPackages(
+    targetPackages: string[],
+    perPackageStats: CleanupTaskStatistics[],
+    cacheStats: { hits: number; misses: number }
+  ): Promise<void> {
     for (const targetPackage of targetPackages) {
       // Manifest cache is keyed per (owner, package, GITHUB_RUN_ID).
       // Restore before reload() so analyzer manifest fetches see the
       // warm cache from prior workflow runs; save once after run() so
       // newly-fetched manifests are persisted for next time.
-      const manifestCache = new ManifestCache(this.config.owner, targetPackage)
-      await manifestCache.restore()
+      // manifest-cache: false opts out: no restore, no save, every
+      // manifest fetched from the registry.
+      const manifestCache = this.config.manifestCache
+        ? new ManifestCache(this.config.owner, targetPackage)
+        : null
+      if (manifestCache) {
+        await manifestCache.restore()
+      } else {
+        core.info(
+          `[${targetPackage}] manifest cache: disabled (manifest-cache: false); fetching every manifest from the registry`
+        )
+      }
 
       const orchestrator = new CleanupOrchestrator(
         this.config,
@@ -172,29 +239,42 @@ class CleanupAction {
       try {
         await orchestrator.init()
         await orchestrator.reload()
-        const stats = await orchestrator.run()
-        perPackageStats.push(stats)
-        globalStatistics = globalStatistics.add(stats)
+        perPackageStats.push(await orchestrator.run())
       } finally {
-        await manifestCache.save()
-        const s = manifestCache.getStats()
-        cacheStats.hits += s.hits
-        cacheStats.misses += s.misses
+        if (manifestCache) {
+          await manifestCache.save()
+          const s = manifestCache.getStats()
+          cacheStats.hits += s.hits
+          cacheStats.misses += s.misses
+        }
       }
     }
+  }
 
-    if (targetPackages.length > 1) {
-      globalStatistics.print()
+  /**
+   * Step outputs (see action.yml): totals across the packages that
+   * completed, and the deleted digests per package as JSON.
+   */
+  private setOutputs(perPackageStats: CleanupTaskStatistics[]): void {
+    let deleted = 0
+    let multiArchDeleted = 0
+    const digests: Record<string, string[]> = {}
+    for (const stats of perPackageStats) {
+      deleted += stats.numberImagesDeleted
+      multiArchDeleted += stats.numberMultiImagesDeleted
+      digests[stats.name] = stats.deletedDigests
     }
+    core.setOutput('deleted-count', deleted)
+    core.setOutput('deleted-multi-arch-count', multiArchDeleted)
 
-    const durationMs = Date.now() - startedAt
-    await this.writeJobSummary(
-      targetPackages,
-      perPackageStats,
-      globalStatistics,
-      durationMs,
-      cacheStats
-    )
+    const json = JSON.stringify(digests)
+    if (Buffer.byteLength(json, 'utf8') > MAX_STEP_OUTPUT_BYTES) {
+      core.warning(
+        `deleted-digests not set: the list of ${deleted} digests exceeds GitHub's 1 MB step output limit. deleted-count and deleted-multi-arch-count are set.`
+      )
+    } else {
+      core.setOutput('deleted-digests', json)
+    }
   }
 
   private async writeJobSummary(
@@ -289,13 +369,22 @@ class CleanupAction {
     if (this.config.useRegex !== undefined) {
       configPairs.push(['use-regex', `${this.config.useRegex}`])
     }
-    configPairs.push(['log-level', `${this.config.logLevel}`])
+    configPairs.push(['log-level', LogLevel[this.config.logLevel]])
 
     // Build an HTML table so it renders correctly inside <details>
+    // Cells hold user-supplied patterns (e.g. `<v1&v2>`), so escape them.
+    const escapeHtml = (value: string): string =>
+      value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
     const buildHtmlTable = (headers: string[], rows: string[][]): string => {
-      const thead = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`
+      const thead = `<tr>${headers.map(h => `<th>${escapeHtml(h)}</th>`).join('')}</tr>`
       const tbody = rows
-        .map(r => `<tr>${r.map(c => `<td>${c}</td>`).join('')}</tr>`)
+        .map(
+          r => `<tr>${r.map(c => `<td>${escapeHtml(c)}</td>`).join('')}</tr>`
+        )
         .join('')
       return `<table>${thead}${tbody}</table>`
     }

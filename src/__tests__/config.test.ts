@@ -116,6 +116,14 @@ describe('Config', () => {
       expect(config.repoType).toBe('Organization')
     })
 
+    it('registers the token with the runner log masker', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+
+      await buildConfig()
+
+      expect(core.setSecret).toHaveBeenCalledWith('test-token')
+    })
+
     it('should auto-populate from GITHUB_REPOSITORY env var', async () => {
       process.env.GITHUB_REPOSITORY = 'auto-owner/auto-repo'
       mockGetInput.mockImplementation((name: string) => {
@@ -254,7 +262,9 @@ describe('Config', () => {
         return inputs[name] || ''
       })
 
-      await expect(buildConfig()).rejects.toThrow('keep-n-tagged is not number')
+      await expect(buildConfig()).rejects.toThrow(
+        'keep-n-tagged is not a whole number: "invalid"'
+      )
     })
 
     it('should throw error for negative keep-n-tagged value', async () => {
@@ -268,6 +278,68 @@ describe('Config', () => {
       })
 
       await expect(buildConfig()).rejects.toThrow('keep-n-tagged is negative')
+    })
+
+    it.each(['1,000', '1e2', '5 images', '2.5', '0x10', '+3', ' '])(
+      'rejects keep-n-untagged %j instead of truncating it',
+      async raw => {
+        process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+        mockGetInput.mockImplementation((name: string) => {
+          const inputs: Record<string, string> = {
+            token: 'test-token',
+            'keep-n-untagged': raw
+          }
+          return inputs[name] || ''
+        })
+
+        await expect(buildConfig()).rejects.toThrow(
+          'keep-n-untagged is not a whole number'
+        )
+      }
+    )
+
+    it('rejects a negative keep-n-untagged', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'keep-n-untagged': '-2'
+        }
+        return inputs[name] || ''
+      })
+
+      await expect(buildConfig()).rejects.toThrow('keep-n-untagged is negative')
+    })
+
+    it('accepts plain whole numbers, including 0 and leading zeros', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'keep-n-tagged': '0',
+          'keep-n-untagged': '010'
+        }
+        return inputs[name] || ''
+      })
+
+      const config = await buildConfig()
+      expect(config.keepNtagged).toBe(0)
+      expect(config.keepNuntagged).toBe(10)
+    })
+
+    it('rejects a count beyond the safe integer range', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'keep-n-tagged': '99999999999999999999'
+        }
+        return inputs[name] || ''
+      })
+
+      await expect(buildConfig()).rejects.toThrow(
+        'keep-n-tagged is not a whole number'
+      )
     })
 
     it('should default deleteUntagged to true when no options are set', async () => {
@@ -344,6 +416,83 @@ describe('Config', () => {
       await expect(buildConfig()).rejects.toThrow(/exclude-tags.*ReDoS-prone/)
     })
 
+    describe('regex syntax is checked up front', () => {
+      const configWith = async (
+        inputs: Record<string, string>,
+        booleans: string[]
+      ): Promise<unknown> => {
+        process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+        mockGetInput.mockImplementation(
+          (name: string) => ({ token: 'test-token', ...inputs })[name] || ''
+        )
+        mockGetBooleanInput.mockImplementation((name: string) =>
+          booleans.includes(name)
+        )
+        try {
+          await buildConfig()
+        } catch (error) {
+          return error
+        }
+        return undefined
+      }
+
+      it.each([
+        ['delete-tags', '('],
+        ['exclude-tags', '[a-']
+      ])(
+        'reports a syntax error in %s as such, not as ReDoS',
+        async (input, pattern) => {
+          const err = await configWith(
+            { [input]: pattern, 'use-regex': 'true' },
+            ['use-regex']
+          )
+          expect(String(err)).toMatch(
+            new RegExp(`${input}: invalid regular expression: `)
+          )
+          expect(String(err)).not.toMatch(/ReDoS/)
+        }
+      )
+
+      it('still checks syntax when skip-regex-checks is on', async () => {
+        const err = await configWith(
+          {
+            'delete-tags': '(',
+            'use-regex': 'true',
+            'skip-regex-checks': 'true'
+          },
+          ['use-regex', 'skip-regex-checks']
+        )
+        expect(String(err)).toMatch(
+          /delete-tags: invalid regular expression: .*Unterminated group/
+        )
+      })
+
+      it('checks the package pattern when expand-packages is on', async () => {
+        const err = await configWith(
+          {
+            package: '  pkg-(  ',
+            'use-regex': 'true',
+            'expand-packages': 'true'
+          },
+          ['use-regex', 'expand-packages']
+        )
+        expect(String(err)).toMatch(/package: invalid regular expression/)
+      })
+
+      it('still reports a valid but ReDoS-prone pattern as ReDoS', async () => {
+        const err = await configWith(
+          { 'delete-tags': '(a+)+$', 'use-regex': 'true' },
+          ['use-regex']
+        )
+        expect(String(err)).toMatch(/delete-tags: .*ReDoS-prone/)
+      })
+
+      it('does not check syntax outside regex mode (wildcards are not regexes)', async () => {
+        const err = await configWith({ 'delete-tags': '(' }, [])
+        expect(err).toBeUndefined()
+      })
+    })
+
     it('skips regex safety checks when skip-regex-checks is enabled', async () => {
       // A ReDoS-prone pattern that would normally be rejected must pass
       // through untouched when the author opts out via skip-regex-checks.
@@ -365,6 +514,141 @@ describe('Config', () => {
       expect(config.useRegex).toBe(true)
       expect(config.skipRegexChecks).toBe(true)
       expect(config.deleteTags).toBe('(a+)+$')
+    })
+
+    it('writes the job summary by default and turns it off with write-summary: false', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) =>
+        name === 'token' ? 'test-token' : ''
+      )
+      expect((await buildConfig()).writeSummary).toBe(true)
+
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'write-summary': 'false'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name !== 'write-summary'
+      )
+      expect((await buildConfig()).writeSummary).toBe(false)
+    })
+
+    it('uses the manifest cache by default and turns it off with manifest-cache: false', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) =>
+        name === 'token' ? 'test-token' : ''
+      )
+      expect((await buildConfig()).manifestCache).toBe(true)
+
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'manifest-cache': 'false'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name !== 'manifest-cache'
+      )
+      expect((await buildConfig()).manifestCache).toBe(false)
+    })
+
+    it('warns when a regex-mode pattern is unanchored', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'delete-tags': '1.0',
+          'exclude-tags': '^latest$',
+          'use-regex': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex'
+      )
+
+      await buildConfig()
+
+      // delete-tags substring-matches (1.0 also hits 21.0.5) → warned;
+      // the anchored exclude-tags must not be.
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^delete-tags:.*unanchored/)
+      )
+      expect(core.warning).not.toHaveBeenCalledWith(
+        expect.stringMatching(/^exclude-tags:/)
+      )
+    })
+
+    it('warns when a regex-mode exclude-tags pattern is unanchored', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'exclude-tags': 'latest',
+          'use-regex': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex'
+      )
+
+      await buildConfig()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^exclude-tags:.*unanchored/)
+      )
+    })
+
+    it('warns about an unanchored package pattern (expand-packages + regex)', async () => {
+      // The third wired branch: config.expandPackages && config.package.
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          package: 'pkg',
+          'use-regex': 'true',
+          'expand-packages': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex' || name === 'expand-packages'
+      )
+
+      await buildConfig()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^package:.*unanchored/)
+      )
+    })
+
+    it('still warns about unanchored patterns when skip-regex-checks is on', async () => {
+      // The anchoring heads-up is about matching semantics, not regex
+      // safety - opting out of the ReDoS/length guards must not mute it.
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'delete-tags': '1.0',
+          'use-regex': 'true',
+          'skip-regex-checks': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex' || name === 'skip-regex-checks'
+      )
+
+      await buildConfig()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^delete-tags:.*unanchored/)
+      )
     })
 
     it('does NOT validate delete-tags as regex when use-regex is false', async () => {

@@ -28,6 +28,7 @@ vi.mock('@actions/core', async () => {
     info: vi.fn(),
     warning: vi.fn(),
     error: vi.fn(),
+    setOutput: vi.fn(),
     debug: vi.fn(),
     setFailed: vi.fn(),
     startGroup: vi.fn(),
@@ -48,14 +49,22 @@ vi.mock('../utils')
 // (which is itself hoisted) safely reference this state — individual
 // tests assign to `mockCacheStats.value` to control what `getStats()`
 // returns for that test.
-const { mockCacheStats } = vi.hoisted(() => ({
-  mockCacheStats: { value: { hits: 0, misses: 0 } }
+const { mockCacheStats, cacheCalls } = vi.hoisted(() => ({
+  mockCacheStats: { value: { hits: 0, misses: 0 } },
+  cacheCalls: { constructed: 0, restored: 0, saved: 0 }
 }))
 vi.mock('../manifest-cache.js', () => {
   return {
     ManifestCache: class {
-      async restore(): Promise<void> {}
-      async save(): Promise<void> {}
+      constructor() {
+        cacheCalls.constructed++
+      }
+      async restore(): Promise<void> {
+        cacheCalls.restored++
+      }
+      async save(): Promise<void> {
+        cacheCalls.saved++
+      }
       getStats(): { hits: number; misses: number } {
         return mockCacheStats.value
       }
@@ -73,6 +82,8 @@ const defaultConfig = (overrides: Partial<Config> = {}): Config =>
     useRegex: false,
     token: 'gh-token',
     dryRun: false,
+    writeSummary: true,
+    manifestCache: true,
     repoType: 'Organization',
     tokenOwnsPackage: false,
     defaultPackageUsed: false,
@@ -150,15 +161,30 @@ describe('main.run()', () => {
       expect(core.setFailed).toHaveBeenCalledWith('config blew up')
     })
 
+    it('reports only the message, never the cause chain (which can carry credentials)', async () => {
+      // An AxiosError cause carries request config, including the
+      // Authorization header. setFailed must get exactly the message.
+      const cause = {
+        config: { headers: { Authorization: 'Bearer secret-token' } }
+      }
+      mockBuildConfig.mockRejectedValueOnce(new Error('x', { cause }))
+
+      await run()
+
+      expect(core.setFailed).toHaveBeenCalledWith('x')
+    })
+
     it('does not call setFailed on success', async () => {
       await run()
       expect(core.setFailed).not.toHaveBeenCalled()
     })
 
-    it('does not call setFailed for non-Error throws', async () => {
+    it('reports non-Error throws via core.setFailed (fail-closed)', async () => {
+      // A string/object rejection must still fail the run — swallowing it
+      // would leave an aborted cleanup reporting success.
       mockBuildConfig.mockRejectedValueOnce('a string, not an Error')
       await run()
-      expect(core.setFailed).not.toHaveBeenCalled()
+      expect(core.setFailed).toHaveBeenCalledWith('a string, not an Error')
     })
   })
 
@@ -245,6 +271,88 @@ describe('main.run()', () => {
         'pkg-a',
         'pkg-b'
       ])
+    })
+
+    it('warns when the package pattern matches every package the token can see', async () => {
+      mockBuildConfig.mockResolvedValue(
+        defaultConfig({
+          expandPackages: true,
+          useRegex: false,
+          package: '*'
+        })
+      )
+      mockPackageRepo.getPackageList.mockResolvedValue([
+        'pkg-a',
+        'pkg-b',
+        'pkg-c'
+      ])
+
+      await run()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining('matched all 3 packages')
+      )
+    })
+
+    it('warns in regex mode too, keyed on the outcome (".*" matches everything)', async () => {
+      mockBuildConfig.mockResolvedValue(
+        defaultConfig({
+          expandPackages: true,
+          useRegex: true,
+          package: '.*'
+        })
+      )
+      mockPackageRepo.getPackageList.mockResolvedValue([
+        'pkg-a',
+        'pkg-b',
+        'pkg-c'
+      ])
+
+      await run()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining('matched all 3 packages')
+      )
+    })
+
+    it('does not warn when the pattern matches only a subset of packages', async () => {
+      mockBuildConfig.mockResolvedValue(
+        defaultConfig({
+          expandPackages: true,
+          useRegex: false,
+          package: 'pkg-*'
+        })
+      )
+      mockPackageRepo.getPackageList.mockResolvedValue([
+        'pkg-a',
+        'pkg-b',
+        'other-c'
+      ])
+
+      await run()
+
+      expect(core.warning).not.toHaveBeenCalledWith(
+        expect.stringContaining('matched all')
+      )
+    })
+
+    it('does not warn when the owner has a single package', async () => {
+      // A one-package owner "matches everything" trivially — warning
+      // there would be pure noise for the common single-repo setup.
+      mockBuildConfig.mockResolvedValue(
+        defaultConfig({
+          expandPackages: true,
+          useRegex: false,
+          package: '*'
+        })
+      )
+      mockPackageRepo.getPackageList.mockResolvedValue(['pkg-a'])
+
+      await run()
+
+      expect(core.warning).not.toHaveBeenCalledWith(
+        expect.stringContaining('matched all')
+      )
     })
 
     it('uses regex when expandPackages=true and useRegex=true', async () => {
@@ -363,6 +471,93 @@ describe('main.run()', () => {
       expect(mockOrchestrator.run).toHaveBeenCalledTimes(2)
     })
 
+    describe('step outputs and write-summary (issue #148)', () => {
+      const stats = (
+        name: string,
+        deleted: number,
+        multi: number,
+        digests: string[]
+      ): CleanupTaskStatistics =>
+        ({
+          name,
+          numberImagesDeleted: deleted,
+          numberMultiImagesDeleted: multi,
+          deletedDigests: digests
+        }) as CleanupTaskStatistics
+      const outputs = (): Record<string, unknown> =>
+        Object.fromEntries(vi.mocked(core.setOutput).mock.calls)
+
+      it('sets totals and per-package digests across all packages', async () => {
+        mockBuildConfig.mockResolvedValue(defaultConfig({ package: 'a,b' }))
+        mockOrchestrator.run
+          .mockResolvedValueOnce(
+            stats('a', 3, 1, ['sha256:a1', 'sha256:a2', 'sha256:a3'])
+          )
+          .mockResolvedValueOnce(stats('b', 0, 0, []))
+
+        await run()
+
+        expect(outputs()).toEqual({
+          'deleted-count': 3,
+          'deleted-multi-arch-count': 1,
+          'deleted-digests': JSON.stringify({
+            a: ['sha256:a1', 'sha256:a2', 'sha256:a3'],
+            b: []
+          })
+        })
+      })
+
+      it('still sets outputs for the packages that completed when a later one fails', async () => {
+        mockBuildConfig.mockResolvedValue(defaultConfig({ package: 'a,b' }))
+        mockOrchestrator.run
+          .mockResolvedValueOnce(stats('a', 2, 0, ['sha256:a1', 'sha256:a2']))
+          .mockRejectedValueOnce(new Error('package b blew up'))
+
+        await run()
+
+        expect(core.setFailed).toHaveBeenCalledWith('package b blew up')
+        expect(outputs()).toEqual({
+          'deleted-count': 2,
+          'deleted-multi-arch-count': 0,
+          'deleted-digests': JSON.stringify({ a: ['sha256:a1', 'sha256:a2'] })
+        })
+        // The summary is only written for a run that completed.
+        expect(core.summary.write).not.toHaveBeenCalled()
+      })
+
+      it('skips deleted-digests with a warning when it would exceed the 1 MB output limit', async () => {
+        const many = Array.from(
+          { length: 20000 },
+          (_, i) => `sha256:${String(i).padStart(64, '0')}`
+        )
+        mockOrchestrator.run.mockResolvedValueOnce(
+          stats('a', many.length, 0, many)
+        )
+
+        await run()
+
+        expect(outputs()['deleted-count']).toBe(20000)
+        expect(outputs()).not.toHaveProperty('deleted-digests')
+        expect(core.warning).toHaveBeenCalledWith(
+          expect.stringContaining('deleted-digests not set')
+        )
+      })
+
+      it('does not write the job summary when write-summary is false', async () => {
+        mockBuildConfig.mockResolvedValue(
+          defaultConfig({ writeSummary: false })
+        )
+
+        await run()
+
+        expect(core.summary.addHeading).not.toHaveBeenCalled()
+        expect(core.summary.write).not.toHaveBeenCalled()
+        // Outputs are independent of the summary (the default mock stats
+        // report 5 deletions).
+        expect(core.setOutput).toHaveBeenCalledWith('deleted-count', 5)
+      })
+    })
+
     it('accumulates per-package stats into a global stats object', async () => {
       mockBuildConfig.mockResolvedValue(defaultConfig({ package: 'a,b,c' }))
 
@@ -414,6 +609,20 @@ describe('main.run()', () => {
         (s: unknown) => typeof s === 'string' && s.includes('Dry run enabled')
       )
       expect(anyMentionsDryRun).toBe(false)
+    })
+
+    it('escapes user patterns and names the log level in the config table', async () => {
+      mockBuildConfig.mockResolvedValue(
+        defaultConfig({ deleteTags: '<v1&v2>', logLevel: 3 })
+      )
+      await run()
+
+      const html = vi
+        .mocked(core.summary.addDetails)
+        .mock.calls.find(c => c[0] === 'Configuration')?.[1] as string
+      expect(html).toContain('<td>&lt;v1&amp;v2&gt;</td>')
+      expect(html).not.toContain('<v1&v2>')
+      expect(html).toContain('<td>log-level</td><td>INFO</td>')
     })
 
     it('includes set config options in the config details block', async () => {
@@ -512,6 +721,32 @@ describe('main.run()', () => {
       // 30/(30+10) = 75%
       expect(flat).toContain('75%')
       expect(flat).toContain('30 hits / 40 lookups')
+    })
+
+    it('restores and saves the manifest cache by default', async () => {
+      Object.assign(cacheCalls, { constructed: 0, restored: 0, saved: 0 })
+
+      await run()
+
+      expect(cacheCalls).toEqual({ constructed: 1, restored: 1, saved: 1 })
+    })
+
+    it('skips the manifest cache entirely with manifest-cache: false', async () => {
+      Object.assign(cacheCalls, { constructed: 0, restored: 0, saved: 0 })
+      mockCacheStats.value = { hits: 30, misses: 10 }
+      mockBuildConfig.mockResolvedValue(defaultConfig({ manifestCache: false }))
+
+      await run()
+
+      expect(cacheCalls).toEqual({ constructed: 0, restored: 0, saved: 0 })
+      // The orchestrator (and so the registry) gets no cache at all.
+      expect(vi.mocked(CleanupOrchestrator).mock.calls[0][3]).toBeNull()
+      expect(core.info).toHaveBeenCalledWith(
+        '[pkg-a] manifest cache: disabled (manifest-cache: false); fetching every manifest from the registry'
+      )
+      // No cache, so no hit-rate row.
+      const overview = vi.mocked(core.summary.addTable).mock.calls[0][0]
+      expect(JSON.stringify(overview)).not.toContain('Manifest cache hit rate')
     })
 
     it('omits the Manifest cache row when the cache saw no lookups', async () => {
