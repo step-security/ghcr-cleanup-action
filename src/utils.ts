@@ -1,4 +1,5 @@
 import * as core from '@actions/core'
+import { createHash } from 'crypto'
 import safeRegex from 'safe-regex2'
 
 // A sha256 digest is 'sha256:' (7) + 64 hex chars = 71 chars total.
@@ -11,9 +12,11 @@ export const MAX_USER_REGEX_LENGTH = 1000
 
 /**
  * Validate a user-supplied regex pattern. Reject patterns that are
- * suspiciously long or that safe-regex2 flags as ReDoS-prone (nested
- * quantifiers, ambiguous alternation, etc.) before they reach
- * `new RegExp(...)` and run against tag/digest/package strings.
+ * suspiciously long or that safe-regex2 flags as ReDoS-prone before
+ * they reach `new RegExp(...)` and run against tag/digest/package
+ * strings. safe-regex2 only analyses star height (nested quantifiers
+ * like `(a+)+`); it does not catch every dangerous pattern — e.g.
+ * ambiguous alternation such as `(a|a)*` passes.
  *
  * Workflow authors are the effective trust boundary, so the primary
  * goal here is preventing self-foot-shooting (a copy-pasted pattern
@@ -23,6 +26,24 @@ export const MAX_USER_REGEX_LENGTH = 1000
  * Throws an Error with a clear message identifying which input
  * failed; otherwise returns silently.
  */
+/**
+ * Fail if `pattern` is not a valid regular expression, naming the input
+ * and the parser's reason. Run before the safety checks (and even with
+ * skip-regex-checks), so a typo is reported as a syntax error rather than
+ * surfacing as a raw SyntaxError mid-run, or as "ReDoS-prone" (safe-regex2
+ * also rejects anything it cannot parse).
+ */
+export function assertValidRegex(pattern: string, source: string): void {
+  try {
+    new RegExp(pattern)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    throw new Error(`${source}: invalid regular expression: ${reason}`, {
+      cause: error
+    })
+  }
+}
+
 export function validateUserRegex(pattern: string, source: string): void {
   if (pattern.length > MAX_USER_REGEX_LENGTH) {
     throw new Error(
@@ -31,7 +52,26 @@ export function validateUserRegex(pattern: string, source: string): void {
   }
   if (!safeRegex(pattern)) {
     throw new Error(
-      `${source}: regex pattern rejected as ReDoS-prone (nested quantifiers or ambiguous alternation). Simplify the pattern or pre-process the input.`
+      `${source}: regex pattern rejected as ReDoS-prone (nested quantifiers). Simplify the pattern or pre-process the input.`
+    )
+  }
+}
+
+/**
+ * Warn when a regex-mode pattern is unanchored. Regex patterns are
+ * applied with `.test()`, which matches anywhere in the value (`1.0`
+ * also matches `21.0.5`) — unlike wildcard mode, which always matches
+ * the whole string. Warn rather than fail: existing workflows may rely
+ * on substring matching deliberately.
+ *
+ * The check is a heuristic (a pattern ending in an escaped `\$` reads
+ * as anchored, `^a|b` anchors only one alternative) — acceptable for
+ * an advisory warning.
+ */
+export function warnIfUnanchoredRegex(pattern: string, source: string): void {
+  if (!pattern.startsWith('^') || !pattern.endsWith('$')) {
+    core.warning(
+      `${source}: regex pattern "${pattern}" is unanchored, so it matches anywhere in the value (e.g. "1.0" also matches "21.0.5"). Use ^...$ to match the whole tag or package name.`
     )
   }
 }
@@ -53,26 +93,107 @@ export function parentDigestFromReferrerTag(tag: string): string | null {
   return digest.slice(0, SHA256_DIGEST_LENGTH)
 }
 
-export function parseChallenge(challenge: string): Map<string, string> {
+/**
+ * Parse a `WWW-Authenticate: Bearer ...` challenge into its parameters
+ * (RFC 7235 auth-params). Quoted values may contain commas (a scope such
+ * as "repository:o/p:pull,push") and backslash escapes; unquoted values
+ * end at the next comma. Parameter names are case-insensitive and are
+ * returned lower-cased. Anything that is not a Bearer challenge yields an
+ * empty map.
+ */
+export function parseChallenge(
+  challenge: string | undefined
+): Map<string, string> {
   const attributes = new Map<string, string>()
-  if (challenge.startsWith('Bearer ')) {
-    challenge = challenge.replace('Bearer ', '')
-    const parts = challenge.split(',')
-    for (const part of parts) {
-      // Split on the first '=' only — values may legitimately contain '='
-      // (e.g. base64-encoded scopes from some token services).
-      const idx = part.indexOf('=')
-      if (idx > 0) {
-        const key = part.substring(0, idx)
-        let value = part.substring(idx + 1)
-        if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-          value = value.substring(1, value.length - 1)
-        }
-        attributes.set(key, value)
+  const scheme = challenge ? /^Bearer\s+/i.exec(challenge) : null
+  if (!challenge || !scheme) {
+    return attributes
+  }
+  const s = challenge.slice(scheme[0].length)
+  let i = 0
+  while (i < s.length) {
+    while (i < s.length && /[\s,]/.test(s[i])) i++
+    if (i >= s.length) break
+    const eq = s.indexOf('=', i)
+    const comma = s.indexOf(',', i)
+    if (eq === -1 || (comma !== -1 && comma < eq)) {
+      // A parameter without '=' is malformed: skip it.
+      if (comma === -1) break
+      i = comma + 1
+      continue
+    }
+    const key = s.slice(i, eq).trim().toLowerCase()
+    i = eq + 1
+    let value = ''
+    if (s[i] === '"') {
+      i++
+      while (i < s.length && s[i] !== '"') {
+        if (s[i] === '\\' && i + 1 < s.length) i++
+        value += s[i]
+        i++
       }
+      i++ // the closing quote
+    } else {
+      const end = s.indexOf(',', i)
+      value = (end === -1 ? s.slice(i) : s.slice(i, end)).trim()
+      i = end === -1 ? s.length : end
+    }
+    if (key) {
+      attributes.set(key, value)
     }
   }
   return attributes
+}
+
+/**
+ * Build the token-service URL for a parsed challenge, refusing any realm
+ * the token should not be sent to. The token goes to the realm as
+ * basic-auth, so a challenge from a hostile registry-url could otherwise
+ * name its own server and collect it. The realm must be https (or plain
+ * http only on the registry's own http host) and on the registry's host
+ * or the GitHub server's host. service and scope are URL-encoded.
+ *
+ * @param attributes A parsed challenge (see {@link isValidChallenge})
+ * @param registryUrl The registry base URL the challenge came from
+ * @param serverUrl The GitHub server URL (GITHUB_SERVER_URL), if known
+ */
+export function buildTokenUrl(
+  attributes: Map<string, string>,
+  registryUrl: string,
+  serverUrl?: string
+): string {
+  const realm = attributes.get('realm') ?? ''
+  let url: URL
+  try {
+    url = new URL(realm)
+  } catch {
+    throw new Error(
+      `the registry's auth challenge names an invalid token service URL "${realm}"`
+    )
+  }
+  const registry = new URL(registryUrl)
+  const hosts = [registry.hostname]
+  if (serverUrl) {
+    try {
+      const server = new URL(serverUrl).hostname
+      if (!hosts.includes(server)) hosts.push(server)
+    } catch {
+      // An unparsable server URL adds no host.
+    }
+  }
+  const secure =
+    url.protocol === 'https:' ||
+    (url.protocol === 'http:' &&
+      registry.protocol === 'http:' &&
+      url.host === registry.host)
+  if (!secure || !hosts.includes(url.hostname)) {
+    throw new Error(
+      `refusing to send the token to ${url.origin}: the registry's auth challenge must name an https token service on ${hosts.join(' or ')}`
+    )
+  }
+  url.searchParams.set('service', attributes.get('service') ?? '')
+  url.searchParams.set('scope', attributes.get('scope') ?? '')
+  return url.toString()
 }
 
 export function isValidChallenge(attributes: Map<string, string>): boolean {
@@ -226,6 +347,8 @@ export class CleanupTaskStatistics {
   name: string
   numberMultiImagesDeleted: number
   numberImagesDeleted: number
+  // Digests of the package versions deleted (or, in a dry run, that would be).
+  deletedDigests: string[] = []
 
   constructor(
     name: string,
@@ -238,11 +361,13 @@ export class CleanupTaskStatistics {
   }
 
   add(other: CleanupTaskStatistics): CleanupTaskStatistics {
-    return new CleanupTaskStatistics(
+    const combined = new CleanupTaskStatistics(
       this.name,
       this.numberMultiImagesDeleted + other.numberMultiImagesDeleted,
       this.numberImagesDeleted + other.numberImagesDeleted
     )
+    combined.deletedDigests = [...this.deletedDigests, ...other.deletedDigests]
+    return combined
   }
 
   print(): void {
@@ -310,11 +435,18 @@ export interface ManifestSubject {
 
 /**
  * Run `worker` over `items` with bounded concurrency. Workers pull from a
- * shared index; ordering of completion is unspecified. Errors propagate.
+ * shared index; ordering of completion is unspecified.
+ *
+ * Fail-fast semantics: on the first worker error no new items are started
+ * (in-flight workers finish their current item), the whole batch is drained
+ * before returning, and the first error is rethrown. This matters because
+ * callers here delete images and flush a per-tree audit log in a `finally`
+ * — letting stray workers keep deleting/logging after the caller has moved
+ * on would corrupt that log and hide later failures.
  *
  * Used to parallelize registry manifest fetches — the registry is on
- * ghcr.io, separate rate budget from api.github.com, and axios-retry
- * already covers transient 429s, so a small fan-out (default ~10) is a big
+ * ghcr.io, separate rate budget from api.github.com, and the registry
+ * client's retry (http-retry.ts) already covers transient 429s, so a small fan-out (default ~10) is a big
  * win on cold caches without risking secondary rate-limit hits.
  */
 export async function runWithConcurrency<T>(
@@ -324,14 +456,82 @@ export async function runWithConcurrency<T>(
 ): Promise<void> {
   const limit = Math.max(1, Math.min(concurrency, items.length))
   let next = 0
+  let failed = false
+  let firstError: unknown
   const launchOne = async (): Promise<void> => {
-    while (true) {
+    while (!failed) {
       const idx = next++
       if (idx >= items.length) return
-      await worker(items[idx], idx)
+      try {
+        await worker(items[idx], idx)
+      } catch (err) {
+        // Record the first error and stop this worker. Peers finish
+        // their current in-flight item, then see the flag and return —
+        // so no new work starts, but nothing is left detached.
+        if (!failed) {
+          failed = true
+          firstError = err
+        }
+        return
+      }
     }
   }
   await Promise.all(Array.from({ length: limit }, launchOne))
+  if (failed) {
+    throw firstError
+  }
+}
+
+/** Resolve after `ms` milliseconds. */
+export async function sleep(ms: number): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, ms))
+}
+
+// Digest algorithms a manifest digest can be checked against, with the
+// hex length each produces. A digest naming anything else cannot be
+// verified, so it never matches.
+const DIGEST_HEX_LENGTH = new Map([
+  ['sha256', 64],
+  ['sha512', 128]
+])
+
+/**
+ * True when `bytes` is exactly the content `digest` names: the digest is
+ * `<algorithm>:<lower-case hex>` for a supported algorithm and the hash
+ * of the bytes equals it. A manifest's digest is the hash of its exact
+ * bytes, so a match proves the bytes are that manifest; this is what
+ * makes manifests fetched from the registry, and entries restored from
+ * the cross-run cache, safe to act on.
+ */
+export function digestMatches(digest: string, bytes: Buffer): boolean {
+  const sep = digest.indexOf(':')
+  if (sep <= 0) return false
+  const algorithm = digest.slice(0, sep)
+  const hex = digest.slice(sep + 1)
+  const length = DIGEST_HEX_LENGTH.get(algorithm)
+  if (
+    length === undefined ||
+    hex.length !== length ||
+    !/^[0-9a-f]+$/.test(hex)
+  ) {
+    return false
+  }
+  return createHash(algorithm).update(bytes).digest('hex') === hex
+}
+
+/**
+ * Parse manifest text (already verified against its digest) into a
+ * Manifest. A leading byte-order mark, which the digest covers but
+ * JSON.parse rejects, is ignored. Throws if the text is not a JSON
+ * object.
+ */
+export function parseManifest(text: string): Manifest {
+  const json = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+  const parsed: unknown = JSON.parse(json)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('manifest is not a JSON object')
+  }
+  return parsed
 }
 
 export interface Manifest {

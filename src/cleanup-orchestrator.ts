@@ -73,8 +73,6 @@ export class CleanupOrchestrator {
   }
 
   async reload(): Promise<void> {
-    this.deleteSet.clear()
-
     // Prime the list of current packages. The afterLoad callback runs
     // inside the "[Loaded package data]" log group, so the manifest-
     // cache prune's diagnostic line lands inside that group rather than
@@ -88,6 +86,19 @@ export class CleanupOrchestrator {
     await this.packageRepo.loadPackages(this.targetPackage, true, () => {
       this.manifestCache?.prune(this.packageRepo.getDigests())
     })
+
+    await this.analyze()
+  }
+
+  /**
+   * Rebuild everything derived from the package list held in packageRepo:
+   * the relationship maps, the deleter, the filter set, exclusions and the
+   * age filter. reload() runs this after fetching the list; after an
+   * untag it can also run on the list packageRepo already holds (see
+   * run()).
+   */
+  private async analyze(): Promise<void> {
+    this.deleteSet.clear()
 
     // Build digestUsedBy + subjectReferrers maps in one pass
     const analysis = await this.manifestAnalyzer.loadDigestUsedByMap()
@@ -142,12 +153,25 @@ export class CleanupOrchestrator {
             'CleanupOrchestrator.run() invariant: imageDeleter is not initialized — reload() must be called before run()'
           )
         }
-        const reloadNeeded = await this.imageDeleter.performUntagging(
+        const listedBefore = this.packageRepo.getDigests()
+        const untag = await this.imageDeleter.performUntagging(
           plan.untagOperations
         )
-        if (reloadNeeded) {
-          core.info('Reloading action due to untagging')
-          await this.reload()
+        if (untag) {
+          // performUntagging left packageRepo holding its own post-untag
+          // reload (or, in a dry run, the simulated untag). Reuse it when
+          // it provably reflects the untag; otherwise reload from the API
+          // as before. On large repos this saves a full package listing.
+          if (this.packageRepo.applyUntag(untag, listedBefore)) {
+            core.info(
+              'Untagging done; re-planning from the updated package list'
+            )
+            this.manifestCache?.prune(this.packageRepo.getDigests())
+            await this.analyze()
+          } else {
+            core.info('Reloading action due to untagging')
+            await this.reload()
+          }
           reloadOccurred = true
         }
       }
@@ -184,7 +208,13 @@ export class CleanupOrchestrator {
       }
     }
 
-    // Process ghost/partial/orphaned images
+    // Process ghost/partial/orphaned images. These are independent `if`
+    // blocks, not an if/else: the two finders return disjoint sets
+    // (findPartialImages excludes the all-children-missing case, which is
+    // exactly what findGhostImages matches), so with both options set a
+    // user asking to delete both categories gets both. An `else if` here
+    // silently dropped every ghost image whenever delete-partial-images
+    // was also on.
     if (this.config.deletePartialImages) {
       const partialImages = await this.imageValidator.findPartialImages(
         this.filterSet
@@ -193,7 +223,8 @@ export class CleanupOrchestrator {
         this.deleteSet.add(digest)
         this.filterSet.delete(digest)
       }
-    } else if (this.config.deleteGhostImages) {
+    }
+    if (this.config.deleteGhostImages) {
       const ghostImages = await this.imageValidator.findGhostImages(
         this.filterSet
       )
@@ -205,7 +236,9 @@ export class CleanupOrchestrator {
 
     if (this.config.deleteOrphanedImages) {
       const orphanedImages = this.imageValidator.findOrphanedImages(
-        this.subjectReferrers
+        this.subjectReferrers,
+        this.excludeTags,
+        this.digestUsedBy
       )
       for (const digest of orphanedImages) {
         this.deleteSet.add(digest)
@@ -259,6 +292,7 @@ export class CleanupOrchestrator {
     )
     this.statistics.numberImagesDeleted = result.numberImagesDeleted
     this.statistics.numberMultiImagesDeleted = result.numberMultiImagesDeleted
+    this.statistics.deletedDigests = [...result.deleted]
 
     // Print statistics
     this.statistics.print()
