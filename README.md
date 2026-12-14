@@ -162,15 +162,17 @@ when the target package isn't linked to any repository at all.
 
 ### Other
 
-| Option              | Default                  | Description                                                                                                                |
-| ------------------- | ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
-| `use-regex`         | `false`                  | Treat `delete-tags`, `exclude-tags`, and `package(s)` as regular expression patterns.                                      |
-| `skip-regex-checks` | `false`                  | Skip the length and ReDoS safety checks on regular expression patterns. Use only for intentionally large/complex patterns. |
-| `dry-run`           | `false`                  | Log everything that would be deleted without making changes.                                                               |
-| `validate`          | `false`                  | After cleanup, verify all multi-arch images have their platform children.                                                  |
-| `registry-url`      | `https://ghcr.io/`       | Container registry URL.                                                                                                    |
-| `github-api-url`    | `https://api.github.com` | GitHub API URL.                                                                                                            |
-| `log-level`         | `info`                   | One of `error`, `warn`, `info`, `debug`.                                                                                   |
+| Option              | Default                  | Description                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `use-regex`         | `false`                  | Treat `delete-tags`, `exclude-tags`, and `package(s)` as regular expression patterns. Unlike wildcard mode, patterns are unanchored: they match anywhere in the value (`1.0` also matches `21.0.5`). Use `^...$` to match the whole tag or package name, and escape dots in version tags (`^v1\.0$`): an unescaped `.` matches any character, so `^v1.0$` also matches `v1x0`. See [Regular expression patterns](#regular-expression-patterns). |
+| `skip-regex-checks` | `false`                  | Skip the length and ReDoS safety checks on regular expression patterns. Use only for intentionally large/complex patterns.                                                                                                                                                                                                                                                                                                                      |
+| `dry-run`           | `false`                  | Log everything that would be deleted without making changes.                                                                                                                                                                                                                                                                                                                                                                                    |
+| `validate`          | `false`                  | After cleanup, verify all multi-arch images have their platform children.                                                                                                                                                                                                                                                                                                                                                                       |
+| `registry-url`      | `https://ghcr.io/`       | Container registry URL.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `github-api-url`    | `https://api.github.com` | GitHub API URL.                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `log-level`         | `info`                   | One of `error`, `warn`, `info`, `debug`.                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `write-summary`     | `true`                   | Write the "GHCR Cleanup Summary" to the workflow run's job summary. Set to `false` to keep the output in the logs only.                                                                                                                                                                                                                                                                                                                         |
+| `manifest-cache`    | `true`                   | Cache manifests between runs, each verified against its digest before use (see [Manifest cache](#manifest-cache)). Set to `false` to fetch every manifest from the registry on each run.                                                                                                                                                                                                                                                        |
 
 ### Conventions
 
@@ -189,12 +191,21 @@ when the target package isn't linked to any repository at all.
 
 Deletes the matching tags. If a tag points to an image that also has other tags,
 the action unlinks the tag without deleting the underlying image — the image is
-removed only once all its tags are gone.
+removed only once all its tags are gone. Unlinking moves the tag to an empty
+placeholder version and then deletes that placeholder; if GitHub's package list
+hasn't caught up within a few seconds, the run fails without deleting anything
+else for that tag, and re-running finishes the job.
 
 ### `exclude-tags`
 
 Tags listed here are excluded from every other rule. Useful as a safety net
 alongside `keep-n-tagged` or `older-than`.
+
+Exclusion protects whole images: exclude a multi-arch image, or a signed image,
+by its own tag and its platform images, signatures and attestations are kept
+with it. Those parts are not protected on their own — when an image is deleted,
+its platform images and referrers are deleted with it, even if one of them
+matches `exclude-tags`.
 
 ```yaml
 with:
@@ -244,6 +255,30 @@ Clean up multi-architecture images whose platform children are missing. Run with
 
 Finds tagged images named `sha256-…` whose corresponding `sha256:` digest no
 longer exists, and deletes them. Catches stranded referrer and cosign artifacts.
+An orphan that matches `exclude-tags`, or contains an attestation or platform
+image that does, is kept.
+
+### Regular expression patterns
+
+With `use-regex: true`, `delete-tags`, `exclude-tags` and `package(s)` are
+JavaScript regular expressions, tested against each tag (and each image digest)
+with no implicit anchoring. Two things catch people out:
+
+- **Anchor the pattern.** `1.0` matches anywhere, including `21.0.5`. Write
+  `^...$` to match the whole tag.
+- **Escape dots.** `.` matches any character, so `^v1.0$` also matches `v1x0`,
+  and a loose pattern can even match inside a `sha256:` digest. Write `\.` for a
+  literal dot: `^v1\.0$`.
+
+Use a plain or single-quoted YAML value so the backslash reaches the action
+unchanged (in a double-quoted value, write `\\.`):
+
+```yaml
+with:
+  use-regex: true
+  exclude-tags: '^(latest|v1\.0)$'
+  delete-tags: '^pr-\d+$'
+```
 
 ## Token setup
 
@@ -310,11 +345,18 @@ with:
 
 ### Manifest cache
 
-The action caches distilled manifest data between runs via `@actions/cache`,
-keyed by digest. Manifests are content-addressed, so cache hits are correct by
-construction — staleness is impossible. Warm runs only fetch manifests for
-digests that aren't already in the cache; on a stable repository that's a
-handful of new manifests per run instead of the entire package.
+The action caches manifests between runs via `@actions/cache`, keyed by digest.
+Warm runs only fetch manifests for digests that aren't already in the cache; on
+a stable repository that's a handful of new manifests per run instead of the
+entire package.
+
+A manifest's digest is the sha256 of its exact bytes, so every manifest is
+verified against its digest before the action uses it. A manifest fetched from
+the registry that doesn't match fails the run. On restore, if any cache entry
+doesn't match (or isn't a valid entry), the whole cache is discarded with a
+warning and every manifest is fetched from the registry. A corrupted or tampered
+cache therefore can't change what the action deletes; at worst it costs a cold
+start. To skip the cache entirely, set `manifest-cache: false`.
 
 The cache hit rate is logged at the end of every run, e.g.
 `manifest cache: 5234/5294 digests served from cache (99%)`.
@@ -360,6 +402,100 @@ REST API to restore one:
   the outer is deleted. Standard ghcr publishers (buildx, cosign,
   attest-build-provenance, etc.) emit single-level indices, so this is
   theoretical for typical workflows — open an issue if you hit it in practice.
+
+## Step outputs
+
+Each run sets these outputs, which later steps can read via
+`steps.<id>.outputs.<name>`. The job summary is separate and can be turned off
+with `write-summary: false`.
+
+| Output                     | Description                                                                                                                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `deleted-count`            | Package versions deleted across all packages, including platform images and referrers deleted with their parent. In a dry run, the number that would be deleted.                                  |
+| `deleted-multi-arch-count` | Multi-architecture images deleted (included in `deleted-count`).                                                                                                                                  |
+| `deleted-digests`          | JSON object mapping each processed package to the digests deleted from it, e.g. `{"my-image": ["sha256:..."]}`. Not set if it would exceed GitHub's 1 MB step output limit (a warning is logged). |
+
+If the run fails partway, the outputs still cover the packages that completed.
+
+To run several cleanup steps but keep one summary, turn the action's summary off
+and write your own from the outputs:
+
+```yaml
+steps:
+  - id: untagged
+    uses: step-security/ghcr-cleanup-action@v1
+    with:
+      package: my-image
+      write-summary: false
+  - id: tagged
+    uses: step-security/ghcr-cleanup-action@v1
+    with:
+      package: my-image
+      keep-n-tagged: 10
+      write-summary: false
+  - name: Summary
+    env:
+      UNTAGGED: ${{ steps.untagged.outputs.deleted-count }}
+      TAGGED: ${{ steps.tagged.outputs.deleted-count }}
+    run: |
+      echo "untagged: $UNTAGGED, tagged: $TAGGED" >> "$GITHUB_STEP_SUMMARY"
+```
+
+### Combining results across a matrix
+
+Each matrix leg is a separate job, and step outputs don't leave their job (a
+matrix job's own `outputs:` keep only the last leg's values). To get one summary
+for a whole matrix, have each leg save its results as an artifact and add a job
+that combines them:
+
+```yaml
+jobs:
+  cleanup:
+    strategy:
+      matrix:
+        package: [app, worker, api]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - id: cleanup
+        uses: step-security/ghcr-cleanup-action@v1
+        with:
+          package: ${{ matrix.package }}
+          write-summary: false
+      - name: Save result
+        env:
+          PACKAGE: ${{ matrix.package }}
+          DELETED: ${{ steps.cleanup.outputs.deleted-count }}
+        run: echo "$PACKAGE $DELETED" > result.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cleanup-${{ matrix.package }}
+          path: result.txt
+
+  summary:
+    needs: cleanup
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cleanup-*
+          path: results
+      - name: Write one summary
+        run: |
+          {
+            echo "| Package | Deleted |"
+            echo "| ------- | ------- |"
+            cat results/*/result.txt | while read -r package deleted; do
+              echo "| $package | $deleted |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+```
+
+If you don't need the packages cleaned in parallel, a single step with
+`packages: app,worker,api` is simpler: it writes one summary with a row per
+package, and its `deleted-digests` output is already keyed by package.
 
 ## Cleanup algorithm
 
