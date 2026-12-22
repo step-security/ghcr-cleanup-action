@@ -1,6 +1,7 @@
 import * as core from '@actions/core'
 import { Config, LogLevel } from './config.js'
 import { OctokitClient } from './octokit-client.js'
+import type { UntagResult } from './cleanup-types.js'
 import { RequestError } from '@octokit/request-error'
 import {
   consoleLogger,
@@ -60,6 +61,11 @@ export class PackageRepo {
   // Populated by loadPackages so the analyzer/deleter don't have to do
   // an O(N×T) scan over every tag for every digest they process.
   referrerTagsByParent = new Map<string, string[]>()
+
+  // Dry-run only: tags a simulated untag removed. Re-applied after every
+  // load so the preview sees the listing a live run would see once its
+  // untag landed (see simulateUntag).
+  private simulatedUntags = new Set<string>()
 
   /**
    * Constructor
@@ -155,7 +161,18 @@ export class PackageRepo {
       // required-field GhPackage type without scattering `?.` guards.
       const ingestPage = (data: unknown[]): void => {
         const packages = data as GhPackage[]
-        for (const packageVersion of packages) {
+        for (const apiVersion of packages) {
+          // Keep only the fields the action uses. The API objects carry
+          // many more (urls, license, description, ...), which adds up to
+          // 100-200 MB on registries with tens of thousands of versions.
+          const packageVersion: GhPackage = {
+            id: apiVersion.id,
+            name: apiVersion.name,
+            updated_at: apiVersion.updated_at,
+            metadata: {
+              container: { tags: [...apiVersion.metadata.container.tags] }
+            }
+          }
           this.digest2Id.set(packageVersion.name, packageVersion.id)
           this.id2Package.set(packageVersion.id, packageVersion)
           for (const tag of packageVersion.metadata.container.tags) {
@@ -185,22 +202,9 @@ export class PackageRepo {
         )
       }
 
-      // Build the fallback-tag-by-parent reverse index in one pass after
-      // the maps are populated. The three call sites that need this
-      // (image-deleter cascade, manifest-analyzer initFilterSet /
-      // primeManifests) used to do O(N×T) scans over every tag per
-      // digest — quadratic on repos with tens of thousands of tags.
-      for (const tag of this.tag2Digest.keys()) {
-        const parent = parentDigestFromReferrerTag(tag)
-        if (parent) {
-          let list = this.referrerTagsByParent.get(parent)
-          if (!list) {
-            list = []
-            this.referrerTagsByParent.set(parent, list)
-          }
-          list.push(tag)
-        }
-      }
+      this.applySimulatedUntags()
+
+      this.rebuildReferrerIndex()
 
       if (output && this.config.logLevel >= LogLevel.INFO) {
         const lines: string[] = []
@@ -257,6 +261,114 @@ export class PackageRepo {
    * Return all tags in use for the package
    * @returns The tags for the package
    */
+  /**
+   * Dry run only: record that `tags` were untagged, and drop them from the
+   * current listing. A live untag moves each tag to a placeholder and then
+   * deletes it, so after the follow-up reload those tags are gone from
+   * their images — and a multi-tag image left with only matched tags gets
+   * deleted on the second pass. A dry run makes no PUTs, so without this
+   * the reload would still list the tags and the preview would omit that
+   * deletion. The removal is re-applied on every later load this run.
+   */
+  simulateUntag(tags: string[]): void {
+    if (!this.config.dryRun) {
+      throw new Error('simulateUntag is only valid in dry-run mode')
+    }
+    for (const tag of tags) {
+      this.simulatedUntags.add(tag)
+    }
+    this.applySimulatedUntags()
+  }
+
+  /**
+   * Build the fallback-tag-by-parent reverse index from tag2Digest. The
+   * three call sites that need it (image-deleter cascade,
+   * manifest-analyzer initFilterSet / primeManifests) used to do O(N×T)
+   * scans over every tag per digest — quadratic on repos with tens of
+   * thousands of tags.
+   */
+  private rebuildReferrerIndex(): void {
+    this.referrerTagsByParent.clear()
+    for (const tag of this.tag2Digest.keys()) {
+      const parent = parentDigestFromReferrerTag(tag)
+      if (parent) {
+        let list = this.referrerTagsByParent.get(parent)
+        if (!list) {
+          list = []
+          this.referrerTagsByParent.set(parent, list)
+        }
+        list.push(tag)
+      }
+    }
+  }
+
+  /**
+   * After an untag, bring the listing up to date without fetching it
+   * again — but only if it provably reflects the untag. The listing is
+   * then the one performUntagging's own reload fetched (or, in a dry run,
+   * the simulated one); this drops the placeholder versions it deleted
+   * and checks:
+   *
+   * - every version listed when the run started (`listedBefore`) is still
+   *   listed, apart from those placeholders: a version missing from a
+   *   stale listing could make its children look orphaned;
+   * - no moved tag is still shown on the image it was moved off.
+   *
+   * If a check fails, return false and leave the listing for the caller
+   * to discard: it must reload from the API, as it always used to.
+   * Staleness of that kind could otherwise only make the second pass
+   * delete less, but the reload keeps the two paths identical.
+   *
+   * @returns true if the listing is now what a fresh load would show for
+   *   the untag; false if the caller must reload
+   */
+  applyUntag(result: UntagResult, listedBefore: Set<string>): boolean {
+    const deleted = new Set(result.deletedPlaceholders)
+    for (const digest of deleted) {
+      const id = this.digest2Id.get(digest)
+      this.digest2Id.delete(digest)
+      if (id !== undefined) {
+        this.id2Package.delete(id)
+      }
+    }
+    for (const [tag, digest] of this.tag2Digest) {
+      if (deleted.has(digest)) {
+        this.tag2Digest.delete(tag)
+      }
+    }
+    this.rebuildReferrerIndex()
+
+    for (const digest of listedBefore) {
+      if (!deleted.has(digest) && !this.digest2Id.has(digest)) {
+        return false
+      }
+    }
+    for (const [tag, source] of result.movedTags) {
+      if (this.tag2Digest.get(tag) === source) {
+        return false
+      }
+      const sourcePackage = this.getPackageByDigest(source)
+      if (sourcePackage?.metadata.container.tags.includes(tag)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private applySimulatedUntags(): void {
+    for (const tag of this.simulatedUntags) {
+      const digest = this.tag2Digest.get(tag)
+      if (digest === undefined) continue
+      this.tag2Digest.delete(tag)
+      const id = this.digest2Id.get(digest)
+      const ghPackage = id === undefined ? undefined : this.id2Package.get(id)
+      if (ghPackage) {
+        ghPackage.metadata.container.tags =
+          ghPackage.metadata.container.tags.filter(t => t !== tag)
+      }
+    }
+  }
+
   getTags(): Set<string> {
     return new Set(this.tag2Digest.keys())
   }
@@ -382,13 +494,81 @@ export class PackageRepo {
         // the guardrail blocks a real, benign scenario — multiple
         // freshly-listed children can all 404 in rapid succession when
         // ghcr's list output is stale. The tolerate-all behaviour is
-        // restored here; genuine permission/config issues surface as
-        // 401/403 at the LIST endpoint, not as 404 on per-version
-        // DELETE-after-LIST.
+        // restored here.
+        //
+        // GitHub also answers 404 instead of 403 when the token may list
+        // the package but not delete from it, e.g. a GITHUB_TOKEN whose
+        // repository lacks the Admin role on the package. Listing a public
+        // package succeeds for any token, so that misconfiguration never
+        // shows at the LIST endpoint. A version that still exists after
+        // its DELETE returned 404 tells the two cases apart (#147).
+        if (await this.packageVersionExists(targetPackage, id)) {
+          throw new Error(
+            `The package "${targetPackage}" version id ${id} still exists after deleting it returned 404, which GitHub reports when the token lacks permission to delete it. For the GITHUB_TOKEN, give the workflow's repository the Admin role under the package's "Manage Actions access" settings; for a personal access token, add the delete:packages scope.`,
+            { cause: error }
+          )
+        }
         logger.warning(
           `The package "${targetPackage}" version id ${id} wasn't found while trying to delete it; treating as already deleted.`
         )
         return
+      }
+      throw error
+    }
+  }
+
+  /**
+   * Checks whether a package version is still present, as a 404 on DELETE
+   * can mean both "already gone" and "not allowed to delete".
+   * @param targetPackage The package name
+   * @param id The package version id
+   * @returns true if the version can still be fetched and is not
+   *   soft-deleted; false on 404 or when `deleted_at` is set
+   */
+  private async packageVersionExists(
+    targetPackage: string,
+    id: number
+  ): Promise<boolean> {
+    const octokit = this.octokitClient.getClient()
+    try {
+      let version: { deleted_at?: string | null }
+      if (this.config.repoType === 'User') {
+        if (this.config.tokenOwnsPackage) {
+          version = (
+            await octokit.rest.packages.getPackageVersionForAuthenticatedUser({
+              package_type: 'container' as const,
+              package_name: targetPackage,
+              package_version_id: id
+            })
+          ).data
+        } else {
+          version = (
+            await octokit.rest.packages.getPackageVersionForUser({
+              package_type: 'container' as const,
+              package_name: targetPackage,
+              username: this.config.owner,
+              package_version_id: id
+            })
+          ).data
+        }
+      } else {
+        version = (
+          await octokit.rest.packages.getPackageVersionForOrganization({
+            package_type: 'container' as const,
+            package_name: targetPackage,
+            org: this.config.owner,
+            package_version_id: id
+          })
+        ).data
+      }
+      // A deleted version stays restorable for 30 days, so GitHub may
+      // still return it here with `deleted_at` set. That means a DELETE
+      // already landed (stale list, or a concurrent delete), so count it
+      // as gone rather than failing the run as a permission problem.
+      return !version.deleted_at
+    } catch (error) {
+      if (error instanceof RequestError && error.status === 404) {
+        return false
       }
       throw error
     }

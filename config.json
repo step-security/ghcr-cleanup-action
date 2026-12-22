@@ -5,8 +5,8 @@
   "action_type": "node",
   "upstream": {
     "repository": "dataaxiom/ghcr-cleanup-action",
-    "synced_tag": "v1.2.2",
-    "synced_commit": "d52806a0dc70b430571a37da1fde39733ffd640f",
+    "synced_tag": "v1.3.0",
+    "synced_commit": "ac45a8c04b1eb4b27974ca79a0a74f344c93664b",
     "archived": false
   },
   "build": {

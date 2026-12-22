@@ -7,16 +7,22 @@ import {
   type MockedFunction
 } from 'vitest'
 import * as core from '@actions/core'
+import { createHash } from 'crypto'
 import {
   parseChallenge,
+  buildTokenUrl,
+  digestMatches,
+  parseManifest,
   isValidChallenge,
   MapPrinter,
   CleanupTaskStatistics,
   parentDigestFromReferrerTag,
   SHA256_DIGEST_LENGTH,
   validateUserRegex,
+  warnIfUnanchoredRegex,
   MAX_USER_REGEX_LENGTH,
-  runWithConcurrency
+  runWithConcurrency,
+  sleep
 } from '../utils'
 
 // Mock @actions/core
@@ -92,6 +98,213 @@ describe('utils', () => {
       const result = parseChallenge(challenge)
 
       expect(result.get('scope')).toBe('repository:user/test:pull=encoded==')
+    })
+
+    it('returns an empty map for an undefined challenge instead of throwing', () => {
+      // A 401 with no www-authenticate header yields undefined here; the
+      // parser must not blow up on .startsWith.
+      expect(() => parseChallenge(undefined)).not.toThrow()
+      expect(parseChallenge(undefined).size).toBe(0)
+    })
+
+    it('keeps commas inside a quoted value (multi-action scope)', () => {
+      const result = parseChallenge(
+        'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:o/p:pull,push"'
+      )
+      expect(result.get('scope')).toBe('repository:o/p:pull,push')
+      expect(result.get('service')).toBe('ghcr.io')
+      expect(result.size).toBe(3)
+    })
+
+    it('accepts whitespace between parameters, any scheme case and mixed-case names', () => {
+      const result = parseChallenge(
+        'bearer Realm="https://ghcr.io/token", service="ghcr.io" ,scope=x'
+      )
+      expect(result.get('realm')).toBe('https://ghcr.io/token')
+      expect(result.get('service')).toBe('ghcr.io')
+      expect(result.get('scope')).toBe('x')
+    })
+
+    it('unescapes backslash escapes in quoted values', () => {
+      const result = parseChallenge('Bearer realm="a\\"b",scope="c\\\\d"')
+      expect(result.get('realm')).toBe('a"b')
+      expect(result.get('scope')).toBe('c\\d')
+    })
+
+    it('skips a malformed parameter and keeps the rest', () => {
+      const result = parseChallenge('Bearer junk,realm="r",scope=s')
+      expect(result.has('junk')).toBe(false)
+      expect(result.get('realm')).toBe('r')
+      expect(result.get('scope')).toBe('s')
+    })
+  })
+
+  describe('digestMatches', () => {
+    const bytes = Buffer.from('{"schemaVersion":2}', 'utf8')
+    const hex = createHash('sha256').update(bytes).digest('hex')
+
+    it('matches the sha256 of the exact bytes', () => {
+      expect(digestMatches(`sha256:${hex}`, bytes)).toBe(true)
+    })
+
+    it('does not match other bytes, even one byte different', () => {
+      expect(
+        digestMatches(`sha256:${hex}`, Buffer.from('{"schemaVersion":3}'))
+      ).toBe(false)
+      expect(
+        digestMatches(`sha256:${hex}`, Buffer.concat([bytes, Buffer.from(' ')]))
+      ).toBe(false)
+      expect(digestMatches(`sha256:${hex}`, Buffer.alloc(0))).toBe(false)
+    })
+
+    it('matches sha512 digests', () => {
+      const h512 = createHash('sha512').update(bytes).digest('hex')
+      expect(digestMatches(`sha512:${h512}`, bytes)).toBe(true)
+      // sha512 hex under the sha256 name: wrong length for the algorithm
+      expect(digestMatches(`sha256:${h512}`, bytes)).toBe(false)
+    })
+
+    it.each([
+      ['no algorithm', hex],
+      ['empty algorithm', `:${hex}`],
+      ['unsupported algorithm', `md5:${hex}`],
+      ['prototype key as algorithm', `constructor:${hex}`],
+      ['upper-case hex', `sha256:${hex.toUpperCase()}`],
+      ['short hex', `sha256:${hex.slice(2)}`],
+      ['long hex', `sha256:${hex}00`],
+      ['non-hex characters', `sha256:${hex.slice(1)}g`],
+      ['empty', '']
+    ])('never matches a digest it cannot verify (%s)', (_label, digest) => {
+      expect(digestMatches(digest, bytes)).toBe(false)
+    })
+  })
+
+  describe('parseManifest', () => {
+    it('parses a JSON object', () => {
+      expect(parseManifest('{"layers":[]}')).toEqual({ layers: [] })
+    })
+
+    it('ignores a leading byte-order mark', () => {
+      expect(parseManifest('\ufeff{"layers":[]}')).toEqual({ layers: [] })
+    })
+
+    it.each(['[]', 'null', '1', '"x"', 'true'])(
+      'rejects a JSON value that is not an object (%s)',
+      text => {
+        expect(() => parseManifest(text)).toThrow(
+          'manifest is not a JSON object'
+        )
+      }
+    )
+
+    it('rejects text that is not JSON', () => {
+      expect(() => parseManifest('not json')).toThrow()
+    })
+  })
+
+  describe('buildTokenUrl', () => {
+    const challenge = (realm: string): Map<string, string> =>
+      new Map([
+        ['realm', realm],
+        ['service', 'ghcr.io'],
+        ['scope', 'repository:o/p:pull,push']
+      ])
+
+    it('builds the ghcr.io token URL with service and scope encoded', () => {
+      const url = new URL(
+        buildTokenUrl(challenge('https://ghcr.io/token'), 'https://ghcr.io/')
+      )
+      expect(url.origin + url.pathname).toBe('https://ghcr.io/token')
+      expect(url.searchParams.get('service')).toBe('ghcr.io')
+      expect(url.searchParams.get('scope')).toBe('repository:o/p:pull,push')
+      expect(url.search).not.toContain(',')
+    })
+
+    it('cannot be steered into extra query parameters by the scope', () => {
+      const attrs = challenge('https://ghcr.io/token')
+      attrs.set('scope', 'x&service=evil')
+      const url = new URL(buildTokenUrl(attrs, 'https://ghcr.io/'))
+      expect(url.searchParams.getAll('service')).toEqual(['ghcr.io'])
+      expect(url.searchParams.get('scope')).toBe('x&service=evil')
+    })
+
+    it('keeps a query string already on the realm', () => {
+      const url = new URL(
+        buildTokenUrl(
+          challenge('https://ghcr.io/token?x=1'),
+          'https://ghcr.io/'
+        )
+      )
+      expect(url.searchParams.get('x')).toBe('1')
+      expect(url.searchParams.get('service')).toBe('ghcr.io')
+    })
+
+    it('refuses a realm on another host', () => {
+      expect(() =>
+        buildTokenUrl(
+          challenge('https://attacker.example/token'),
+          'https://ghcr.io/'
+        )
+      ).toThrow(/refusing to send the token to https:\/\/attacker\.example/)
+    })
+
+    it('refuses a look-alike host that only shares a suffix', () => {
+      expect(() =>
+        buildTokenUrl(
+          challenge('https://evilghcr.io/token'),
+          'https://ghcr.io/'
+        )
+      ).toThrow(/refusing to send the token/)
+      expect(() =>
+        buildTokenUrl(
+          challenge('https://ghcr.io.attacker.example/token'),
+          'https://ghcr.io/'
+        )
+      ).toThrow(/refusing to send the token/)
+    })
+
+    it('refuses a plain-http realm for an https registry', () => {
+      expect(() =>
+        buildTokenUrl(challenge('http://ghcr.io/token'), 'https://ghcr.io/')
+      ).toThrow(/refusing to send the token/)
+    })
+
+    it('allows plain http only on the http registry host itself', () => {
+      expect(
+        buildTokenUrl(
+          challenge('http://registry.local:5000/token'),
+          'http://registry.local:5000/'
+        )
+      ).toContain('http://registry.local:5000/token?')
+      expect(() =>
+        buildTokenUrl(
+          challenge('http://registry.local:6000/token'),
+          'http://registry.local:5000/'
+        )
+      ).toThrow(/refusing to send the token/)
+    })
+
+    it('allows the GitHub server host (GitHub Enterprise Server)', () => {
+      expect(
+        buildTokenUrl(
+          challenge('https://ghes.example.com/token'),
+          'https://containers.ghes.example.com/',
+          'https://ghes.example.com'
+        )
+      ).toContain('https://ghes.example.com/token?')
+      expect(() =>
+        buildTokenUrl(
+          challenge('https://other.example.com/token'),
+          'https://containers.ghes.example.com/',
+          'https://ghes.example.com'
+        )
+      ).toThrow(/on containers\.ghes\.example\.com or ghes\.example\.com/)
+    })
+
+    it('refuses a realm that is not a URL', () => {
+      expect(() =>
+        buildTokenUrl(challenge('/token'), 'https://ghcr.io/')
+      ).toThrow(/invalid token service URL/)
     })
   })
 
@@ -253,6 +466,14 @@ describe('utils', () => {
   })
 
   describe('CleanupTaskStatistics', () => {
+    it('add() concatenates the deleted digests', () => {
+      const a = new CleanupTaskStatistics('a', 0, 1)
+      a.deletedDigests = ['sha256:a']
+      const b = new CleanupTaskStatistics('b', 0, 1)
+      b.deletedDigests = ['sha256:b']
+      expect(a.add(b).deletedDigests).toEqual(['sha256:a', 'sha256:b'])
+    })
+
     it('should initialize with provided values', () => {
       const stats = new CleanupTaskStatistics('test-package', 5, 10)
 
@@ -393,6 +614,26 @@ describe('utils', () => {
     })
   })
 
+  describe('warnIfUnanchoredRegex', () => {
+    it('warns for a fully unanchored pattern', () => {
+      warnIfUnanchoredRegex('1.0', 'delete-tags')
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^delete-tags:.*unanchored/)
+      )
+    })
+
+    it('warns when only one end is anchored', () => {
+      warnIfUnanchoredRegex('^v1.*', 'delete-tags')
+      warnIfUnanchoredRegex('.*-rc$', 'exclude-tags')
+      expect(core.warning).toHaveBeenCalledTimes(2)
+    })
+
+    it('stays silent for an anchored pattern', () => {
+      warnIfUnanchoredRegex('^release-[0-9]+$', 'package')
+      expect(core.warning).not.toHaveBeenCalled()
+    })
+  })
+
   describe('runWithConcurrency', () => {
     it('processes every item exactly once', async () => {
       const items = Array.from({ length: 25 }, (_, i) => i)
@@ -425,6 +666,78 @@ describe('utils', () => {
       ).rejects.toThrow('boom')
     })
 
+    it('stops starting new items after the first failure', async () => {
+      // concurrency 1 makes ordering deterministic: item 2 throws, so
+      // items 3-5 must never be started.
+      const seen: number[] = []
+      await expect(
+        runWithConcurrency([1, 2, 3, 4, 5], 1, async n => {
+          seen.push(n)
+          if (n === 2) throw new Error('boom')
+        })
+      ).rejects.toThrow('boom')
+      expect(seen).toEqual([1, 2])
+    })
+
+    it('stops peers from starting new items after one fails (concurrency > 1)', async () => {
+      // Worker A fails on item 0 straight away; worker B is busy with
+      // item 1. When B finishes it must see the failure and NOT pull
+      // items 2+ — the core fail-fast property, which concurrency 1 can't
+      // distinguish from the failing worker simply returning.
+      const started: number[] = []
+      await expect(
+        runWithConcurrency([0, 1, 2, 3], 2, async n => {
+          started.push(n)
+          if (n === 0) throw new Error('boom')
+          await new Promise(resolve => setTimeout(resolve, 20))
+        })
+      ).rejects.toThrow('boom')
+      expect(started).toEqual([0, 1])
+    })
+
+    it('rejects even when the worker throws a falsy value', async () => {
+      // Deliberately throwing non-Error values: a falsy rejection must
+      // still fail the batch rather than resolve as success.
+      await expect(
+        runWithConcurrency([1], 1, async () => {
+          // eslint-disable-next-line no-throw-literal
+          throw undefined
+        })
+      ).rejects.toBeUndefined()
+      await expect(
+        runWithConcurrency([1], 1, async () => {
+          // eslint-disable-next-line no-throw-literal
+          throw 0
+        })
+      ).rejects.toBe(0)
+    })
+
+    it('rethrows the first error, not a later one', async () => {
+      await expect(
+        runWithConcurrency([0, 1], 2, async n => {
+          if (n === 0) throw new Error('first')
+          await new Promise(resolve => setTimeout(resolve, 10))
+          throw new Error('second')
+        })
+      ).rejects.toThrow('first')
+    })
+
+    it('drains in-flight workers before returning (no detached work)', async () => {
+      // item 0 throws immediately; items 1 and 2 are already in flight
+      // with a delay. The call must not settle until they finish — so by
+      // the time it rejects, both have completed (not left running in the
+      // background as the old Promise.all-reject behavior did).
+      let completed = 0
+      await expect(
+        runWithConcurrency([0, 1, 2], 3, async n => {
+          if (n === 0) throw new Error('boom')
+          await new Promise(resolve => setTimeout(resolve, 20))
+          completed++
+        })
+      ).rejects.toThrow('boom')
+      expect(completed).toBe(2)
+    })
+
     it('handles empty input', async () => {
       const seen: number[] = []
       await runWithConcurrency([], 5, async n => {
@@ -440,6 +753,25 @@ describe('utils', () => {
         seen.push(n)
       })
       expect(seen.sort((a, b) => a - b)).toEqual([1, 2])
+    })
+  })
+
+  describe('sleep', () => {
+    it('resolves after the given delay', async () => {
+      vi.useFakeTimers()
+      try {
+        let done = false
+        const p = (async (): Promise<void> => {
+          await sleep(1000)
+          done = true
+        })()
+        expect(done).toBe(false)
+        await vi.advanceTimersByTimeAsync(1000)
+        await p
+        expect(done).toBe(true)
+      } finally {
+        vi.useRealTimers()
+      }
     })
   })
 })
