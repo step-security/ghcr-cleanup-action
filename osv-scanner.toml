@@ -1,3 +1,9 @@
 [[IgnoredVulns]]
-id = "GHSA-mh99-v99m-4gvg"
-reason = "brace-expansion DoS — fix requires v5.0.8 which is a breaking major bump; no exploitable path in this action"
+id = "GHSA-2gwh-2hvc-7qgh"
+reason = '''
+ReDoS in @actions/glob globEscape via the /(\[)(?=[^/]+\])/ regex. Unexploitable
+here: the only paths passed through @actions/cache (and on to globEscape) are
+constructed from owner/package values sanitized to [a-zA-Z0-9._-], which cannot
+contain the '[' character that triggers backtracking. No fixed version exists
+upstream (all releases 0.5.0-0.7.0 are affected).
+'''
