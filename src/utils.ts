@@ -553,6 +553,11 @@ export function parseManifest(text: string): Manifest {
   return parsed
 }
 
+/** Resolve after `ms` milliseconds. */
+export async function sleep(ms: number): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, ms))
+}
+
 export interface Manifest {
   mediaType?: string
   schemaVersion?: number
