@@ -201,6 +201,31 @@ describe('ImageDeleter', () => {
       expect(mockPackageRepo.simulateUntag).toHaveBeenCalledWith(['v1.0'])
     })
 
+    it('skips the reload + placeholder-delete phase under dry-run', async () => {
+      // With dry-run on, putManifest is a no-op, so the tags still point
+      // at the live images. Resolving tags after the reload would find
+      // the live digests and log them as being deleted — the preview
+      // must stop after the untag (PUT) phase.
+      context.config.dryRun = true
+      const untagOps = new Map([['digest1', ['v1.0']]])
+
+      mockPackageRepo.getPackageByDigest.mockReturnValue({
+        name: 'digest1',
+        metadata: { container: { tags: ['v1.0', 'latest'] } }
+      })
+
+      mockRegistry.getRawManifestByDigest.mockResolvedValue({
+        manifests: []
+      })
+
+      const result = await deleter.performUntagging(untagOps)
+
+      expect(result).toBe(true)
+      expect(mockRegistry.putManifest).toHaveBeenCalledTimes(1)
+      expect(mockPackageRepo.loadPackages).not.toHaveBeenCalled()
+      expect(mockPackageRepo.deletePackageVersion).not.toHaveBeenCalled()
+    })
+
     it('should skip untagging if only one tag remains', async () => {
       sourceWithTags(['v1.0'], { manifests: [] })
 
@@ -356,6 +381,123 @@ describe('ImageDeleter', () => {
         72,
         'sha256:placeholder-v2',
         ['v2']
+      )
+    })
+
+    it('reloads again when a placeholder is not yet listed, then deletes it', async () => {
+      // Eventual-consistency race: the first reload still shows the tag on
+      // its source image (stale), the second shows the fresh placeholder.
+      // The delete must land on the placeholder, never the source image.
+      const untagOps = new Map([['digest1', ['v1.0']]])
+      mockPackageRepo.getPackageByDigest.mockReturnValue({
+        name: 'digest1',
+        metadata: { container: { tags: ['v1.0', 'latest'] } }
+      })
+      mockRegistry.getRawManifestByDigest.mockResolvedValue({
+        manifests: [{ digest: 'sha256:child' }]
+      })
+      // First resolution: still the source digest (stale). Then: the
+      // freshly-created placeholder digest.
+      mockPackageRepo.getDigestByTag
+        .mockReturnValueOnce('digest1')
+        .mockReturnValue('sha256:empty-v1.0')
+      mockPackageRepo.getIdByDigest.mockReturnValue(99)
+
+      vi.useFakeTimers()
+      try {
+        const p = deleter.performUntagging(untagOps)
+        await vi.runAllTimersAsync()
+        await p
+      } finally {
+        vi.useRealTimers()
+      }
+
+      expect(mockPackageRepo.loadPackages).toHaveBeenCalledTimes(2)
+      expect(mockPackageRepo.deletePackageVersion).toHaveBeenCalledTimes(1)
+      expect(mockPackageRepo.deletePackageVersion).toHaveBeenCalledWith(
+        'test-package',
+        99,
+        'sha256:empty-v1.0',
+        ['v1.0']
+      )
+    })
+
+    it('skips the delete (never touches the source image) if the placeholder never appears', async () => {
+      // The reload stays stale for the whole retry budget: the tag keeps
+      // resolving to its source image. Deleting it would remove the source
+      // image and its other tags — so the delete must be skipped entirely.
+      const untagOps = new Map([['digest1', ['v1.0']]])
+      mockPackageRepo.getPackageByDigest.mockReturnValue({
+        name: 'digest1',
+        metadata: { container: { tags: ['v1.0', 'latest'] } }
+      })
+      mockRegistry.getRawManifestByDigest.mockResolvedValue({
+        manifests: [{ digest: 'sha256:child' }]
+      })
+      // Always the source digest — the placeholder is never listed.
+      mockPackageRepo.getDigestByTag.mockReturnValue('digest1')
+
+      vi.useFakeTimers()
+      let result: boolean | undefined
+      try {
+        const p = deleter.performUntagging(untagOps)
+        await vi.runAllTimersAsync()
+        result = await p
+      } finally {
+        vi.useRealTimers()
+      }
+
+      expect(result).toBe(true)
+      expect(mockPackageRepo.deletePackageVersion).not.toHaveBeenCalled()
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Skipping its delete')
+      )
+      expect(mockPackageRepo.loadPackages).toHaveBeenCalledTimes(4)
+    })
+
+    it('in a mixed batch, deletes the visible placeholder and skips the still-stale one', async () => {
+      // Two tags on one source image: v1's placeholder becomes visible,
+      // v2's never does. The per-tag split must delete ONLY v1's
+      // placeholder and skip v2 — never touching the source image.
+      const untagOps = new Map([['digest1', ['v1', 'v2']]])
+      mockPackageRepo.getPackageByDigest.mockReturnValue({
+        name: 'digest1',
+        metadata: { container: { tags: ['v1', 'v2', 'latest'] } }
+      })
+      mockRegistry.getRawManifestByDigest.mockResolvedValue({
+        manifests: [{ digest: 'sha256:child' }]
+      })
+      // v1 resolves to a fresh placeholder; v2 stays pinned to the source.
+      mockPackageRepo.getDigestByTag.mockImplementation((tag: string) =>
+        tag === 'v1' ? 'sha256:empty-v1' : 'digest1'
+      )
+      // The source digest has a REAL id (999): a reverted (no-skip)
+      // implementation would resolve v2 to it and delete the source —
+      // so this test fails on revert, not just when the split is absent.
+      mockPackageRepo.getIdByDigest.mockImplementation((digest: string) =>
+        digest === 'sha256:empty-v1' ? 77 : 999
+      )
+
+      vi.useFakeTimers()
+      try {
+        const p = deleter.performUntagging(untagOps)
+        await vi.runAllTimersAsync()
+        await p
+      } finally {
+        vi.useRealTimers()
+      }
+
+      // Exactly one delete, on v1's placeholder — not the source digest.
+      expect(mockPackageRepo.deletePackageVersion).toHaveBeenCalledTimes(1)
+      expect(mockPackageRepo.deletePackageVersion).toHaveBeenCalledWith(
+        'test-package',
+        77,
+        'sha256:empty-v1',
+        ['v1']
+      )
+      // v2 is skipped with a warning; the source image is never deleted.
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringContaining('Untag "v2"')
       )
     })
 

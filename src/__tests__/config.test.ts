@@ -556,6 +556,46 @@ describe('Config', () => {
       expect((await buildConfig()).manifestCache).toBe(false)
     })
 
+    it('writes the job summary by default and turns it off with write-summary: false', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) =>
+        name === 'token' ? 'test-token' : ''
+      )
+      expect((await buildConfig()).writeSummary).toBe(true)
+
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'write-summary': 'false'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name !== 'write-summary'
+      )
+      expect((await buildConfig()).writeSummary).toBe(false)
+    })
+
+    it('uses the manifest cache by default and turns it off with manifest-cache: false', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) =>
+        name === 'token' ? 'test-token' : ''
+      )
+      expect((await buildConfig()).manifestCache).toBe(true)
+
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'manifest-cache': 'false'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name !== 'manifest-cache'
+      )
+      expect((await buildConfig()).manifestCache).toBe(false)
+    })
+
     it('warns when a regex-mode pattern is unanchored', async () => {
       process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
       mockGetInput.mockImplementation((name: string) => {
@@ -604,6 +644,27 @@ describe('Config', () => {
       )
     })
 
+    it('warns when a regex-mode exclude-tags pattern is unanchored', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'exclude-tags': 'latest',
+          'use-regex': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex'
+      )
+
+      await buildConfig()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^exclude-tags:.*unanchored/)
+      )
+    })
+
     it('warns about an unanchored package pattern (expand-packages + regex)', async () => {
       // The third wired branch: config.expandPackages && config.package.
       process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
@@ -624,6 +685,80 @@ describe('Config', () => {
 
       expect(core.warning).toHaveBeenCalledWith(
         expect.stringMatching(/^package:.*unanchored/)
+      )
+    })
+
+    it('warns about an unanchored package pattern (expand-packages + regex)', async () => {
+      // The third wired branch: config.expandPackages && config.package.
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          package: 'pkg',
+          'use-regex': 'true',
+          'expand-packages': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex' || name === 'expand-packages'
+      )
+
+      await buildConfig()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^package:.*unanchored/)
+      )
+    })
+
+    it('still warns about unanchored patterns when skip-regex-checks is on', async () => {
+      // The anchoring heads-up is about matching semantics, not regex
+      // safety - opting out of the ReDoS/length guards must not mute it.
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'delete-tags': '1.0',
+          'use-regex': 'true',
+          'skip-regex-checks': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex' || name === 'skip-regex-checks'
+      )
+
+      await buildConfig()
+
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^delete-tags:.*unanchored/)
+      )
+    })
+
+    it('warns when a regex-mode pattern is unanchored', async () => {
+      process.env.GITHUB_REPOSITORY = 'test-owner/test-repo'
+      mockGetInput.mockImplementation((name: string) => {
+        const inputs: Record<string, string> = {
+          token: 'test-token',
+          'delete-tags': '1.0',
+          'exclude-tags': '^latest$',
+          'use-regex': 'true'
+        }
+        return inputs[name] || ''
+      })
+      mockGetBooleanInput.mockImplementation(
+        (name: string) => name === 'use-regex'
+      )
+
+      await buildConfig()
+
+      // delete-tags substring-matches (1.0 also hits 21.0.5) → warned;
+      // the anchored exclude-tags must not be.
+      expect(core.warning).toHaveBeenCalledWith(
+        expect.stringMatching(/^delete-tags:.*unanchored/)
+      )
+      expect(core.warning).not.toHaveBeenCalledWith(
+        expect.stringMatching(/^exclude-tags:/)
       )
     })
 

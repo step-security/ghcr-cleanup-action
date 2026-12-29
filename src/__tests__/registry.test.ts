@@ -263,6 +263,34 @@ describe('Registry', () => {
       expect(message).not.toContain('super-secret-credential')
     })
 
+    it('throws a generic error without leaking the token-service response body', async () => {
+      // 401 challenge, then a token exchange whose body carries a
+      // credential under a key we do not read (access_token). The thrown
+      // message must NOT echo that body into the (possibly public) log.
+      mockAxiosInstance.get.mockRejectedValueOnce(
+        fakeAxiosError({
+          status: 401,
+          headers: {
+            'www-authenticate':
+              'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:test-owner/pkg:pull"'
+          }
+        })
+      )
+      mockAxiosInstance.get.mockResolvedValueOnce({
+        data: { access_token: 'super-secret-credential' }
+      })
+
+      let message: string
+      try {
+        await registry.login('pkg')
+        throw new Error('expected login to reject')
+      } catch (e) {
+        message = (e as Error).message
+      }
+      expect(message).toMatch(/login failed: token service returned no token/)
+      expect(message).not.toContain('super-secret-credential')
+    })
+
     it('rethrows non-401 axios errors instead of swallowing them', async () => {
       mockAxiosInstance.get.mockRejectedValueOnce(
         fakeAxiosError({ status: 500 })
@@ -297,6 +325,18 @@ describe('Registry', () => {
         /401 without a www-authenticate challenge/
       )
       expect((err as Error).cause).toBe(the401)
+    })
+
+    it('throws a clear error when a 401 has no www-authenticate header', async () => {
+      // Proxy / misconfigured registry-url can 401 without a challenge;
+      // must not crash with an opaque "Cannot read properties of undefined".
+      mockAxiosInstance.get.mockRejectedValueOnce(
+        fakeAxiosError({ status: 401, headers: {} })
+      )
+
+      await expect(registry.login('pkg')).rejects.toThrow(
+        /401 without a www-authenticate challenge/
+      )
     })
 
     it('rethrows non-axios errors', async () => {
@@ -773,6 +813,16 @@ describe('Registry', () => {
         /401 without a www-authenticate challenge/
       )
       expect((err as Error).cause).toBe(the401)
+    })
+
+    it('throws a clear error when a push 401 has no www-authenticate header', async () => {
+      mockAxiosInstance.put.mockRejectedValueOnce(
+        fakeAxiosError({ status: 401, headers: {} })
+      )
+
+      await expect(
+        registry.putManifest('latest', { mediaType: 'x' }, false)
+      ).rejects.toThrow(/401 without a www-authenticate challenge/)
     })
 
     it('reuses a cached push token across calls without re-exchanging on 401', async () => {
